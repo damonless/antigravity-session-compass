@@ -1,36 +1,38 @@
-# 06 — 测试策略与验收矩阵 (TEST)
+# 06 — 测试策略与验收追溯矩阵
+
+> **原则**：零外部测试框架，全链路基于 Node 22 内置 `node:test` + `node:assert/strict` 构建三级金字塔。
 
 ---
 
 ## 1. 三级测试金字塔
 
-| 层级 | 运行方式 | 覆盖范围 | 退出门禁 |
+| 层级 | 范围与运行方式 | 覆盖重点 | 目标耗时 |
 | :--- | :--- | :--- | :--- |
-| **L1：纯函数单测** | `node --test "test/**/*.test.mjs"` | 规则解析/迁移、首问清洗、低值判定、防中文黏连分支正则、标题合成、FTS5 + `<3` 字 CJK `LIKE`、Commit Guard | 100% 通过，零跳过 |
-| **L2：契约集成测试** | 本地 Mock HTTP Server + 临时 `PLUGIN_DATA` 目录 | `apply-sync.mjs`（人工锁拦截、快照创建与精准回滚、`UpdateConversation` 幂等）；`Stop` Hook（stdin/stdout 契约、子代理跳过、防死循环）；MCP stdio JSON-RPC 握手与 `ui://` 资源输出；`agy -p` 输出解析容错 | 100% 通过，零真机污染 |
-| **L3：真机实盘验收** | 本机 Antigravity `hub-2.40.1` 安装插件并实测 | `agy plugin validate --strict`；新对话 1 轮自动立牌；2–3 轮精修；手改标题后锁定；`aux_pane` Pin Tab 趁热分流；`global` 批量工作台与明暗主题切换 | 全 `AC` 实证截图/日志闭环 |
+| **L1 单元测试** | `node --test "test/rules/*.test.mjs" "test/extract/*.test.mjs" "test/index/*.test.mjs" "test/tooling/*.test.mjs"` | 首问清洗、防中文黏连分支正则、人工标题锁、低值判定、v2 规则解析、FTS5 与 `<3` 字 CJK `LIKE` 降级、Commit 校验与行数检查 | `< 2 s` |
+| **L2 集成测试** | `node --test "test/sync/*.test.mjs" "test/hooks/*.test.mjs" "test/mcp/*.test.mjs" "test/ai/*.test.mjs"` | 本地 HTTP mock `ConversationService` 闭环、`apply-sync.mjs` 人工锁保护与 15 份快照回滚、`Stop` Hook 四重防死循环门禁、MCP stdio JSON-RPC 握手与 `app-only` 工具、`agy -p` Schema 解析与超时降级 | `< 5 s` |
+| **L3 真机验收** | 安装至 `~/.gemini/config/plugins/antigravity-session-compass/` 实测 | `agy plugin validate --strict`、新会话第 1 轮自动改名、手改后二轮零覆写、`aux_pane`（Pin Tab + 明暗主题切换）与 `global` 批量入队排空、原生 `Ctrl+K` 命中验证 | 人工 + 脚本约 5 分钟 |
 
 ---
 
-## 2. `AC-01` ~ `AC-18` 全链路可追溯矩阵
+## 2. `AC-01` ~ `AC-18` 可追溯验收矩阵
 
-| AC 编号 | 验收要点 | 验证层级 | 目标测试文件 / 命令 |
+| AC | 所属阶段 | 自动/真机验证手段 | 通过标准 |
 | :--- | :--- | :--- | :--- |
-| `AC-01` | Stage 1 第 1 轮自动立牌（`<100ms` 计算） | L1 + L2 + L3 | `test/hooks/stop-handler.test.mjs` |
-| `AC-02` | Stage 2 第 2–3 轮或结构化精修（仅 1 次） | L1 + L2 + L3 | `test/ai/stage2-refiner.test.mjs` |
-| `AC-03` | 隐式人工锁（侧栏手改后永不覆写） | L1 + L2 + L3 | `test/sync/sync-runner.test.mjs` |
-| `AC-04` | 子代理过滤与 `continuationActive` 防死循环 | L1 + L2 | `test/hooks/stop-handler.test.mjs` |
-| `AC-05` | 分支防中文零间隔黏连 | L1 | `test/rules/branch-guard.test.mjs` |
-| `AC-06` | 低值会话识别与保留策略 | L1 | `test/extract/prompt-cleaner.test.mjs` |
-| `AC-07` | 旧版 v2 `rename_rules.json` 无损兼容导入 | L1 | `test/rules/schema.test.mjs` |
-| `AC-08` | `aux_pane` 趁热快改、置顶/标星/归档、1 句结论 | L2 + L3 | 真机 `aux_pane` 交互验收 |
-| `AC-09` | `global` 批量过滤、左表右检与入队落盘 | L2 + L3 | 真机 `global` 交互验收 |
-| `AC-10` | 规则编辑器双模切换与真会话沙盒试跑 | L1 + L3 | `test/mcp/tools.test.mjs` |
-| `AC-11` | 15 份快照保存与按条目精准回滚 | L1 + L2 | `test/index/snapshots.test.mjs` & `test/sync/sync-runner.test.mjs` |
-| `AC-12` | FTS5 跨文件/分支/单号/结论秒搜与 `<3` 字 CJK 回退 | L1 | `test/index/fts-search.test.mjs` |
-| `AC-13` | `aux_pane`/`global` 双面自适应与明暗主题同步 | L3 | 真机切换 Light/Dark 主题检查 |
-| `AC-14` | 状态即写即存（无 teardown 丢数防护） | L2 + L3 | `test/mcp/tools.test.mjs` |
-| `AC-15` | 零 `.pb`/`.pbtxt`/内部 DB 读写 | L1（静态扫描） | 源码静态检查 `pbtxt`/`state.vscdb` 零命中 |
-| `AC-16` | 所有源码/脚本文件 `<= 600` 物理行 | L1 | `node scripts/check-line-limits.mjs` |
-| `AC-17` | `agy plugin validate --strict` 通过且 UI `< 1 MiB` | L3 | `agy plugin validate <dir> --strict` |
-| `AC-18` | Git 仓零私有邮箱、内网域名或雇主项目代号 | L1（隐私扫描） | `git grep` 隐私词零命中 |
+| `AC-01` | M2 | L2 Hook 集成 + L3 真机新会话 | 第 1 轮 `Stop` `<100 ms` 完成计算并写回规范标题 |
+| `AC-02` | M3 | L2 AI Mock + L3 真机第 2–3 轮 | 触发 1 次精修，`agy -p --json-schema` 输出合法 JSON |
+| `AC-03` | M1/M2 | L1/L2 `human-lock.test` + L3 手改复测 | `live_title != last_auto_title` 时 0 覆写并置 `locked=1` |
+| `AC-04` | M2 | L2 `stop-hook.test` | 子代理 / 错误终止 / `continuationActive=true` 均返回 `{}` |
+| `AC-05` | M1 | L1 `branch-guard.test` | 零间隔中文词拒捕，带分隔符有效分支 100% 命中 |
+| `AC-06` | M1 | L1 `low-value.test` | 短寒暄标为低值，不覆写非空旧标题 |
+| `AC-07` | M1 | L1 `rules-import.test` | 完整导入 v2 `rename_rules.json` 并通过 Schema 校验 |
+| `AC-08` | M4 | L3 `aux_pane` 真机检查 | 侧栏展示最近会话、备选芯片、置顶/标星/归档/锁定与结论框 |
+| `AC-09` | M4 | L3 `global` 真机检查 | 左侧栏全页完成筛选、左表右检编辑与批量入队 |
+| `AC-10` | M4 | L2 MCP 工具 + L3 沙盒试跑 | 20 条真会话即时预览且不修改远端会话或磁盘规则 |
+| `AC-11` | M1/M4 | L2 `snapshot-rollback.test` + L3 复测 | 保留最近 15 份快照，单条回滚精确还原原标题 |
+| `AC-12` | M1/M4 | L1 `fts-search.test` | 文件/分支/单号/结论跨字段 `<50 ms` 命中；`<3` 字 CJK 可搜 |
+| `AC-13` | M4 | L3 明暗主题切换检查 | `aux_pane` 与 `global` 切换主题样式即时跟随无硬编码残影 |
+| `AC-14` | M4 | L2/L3 关窗重开复测 | 编辑规则/备忘后直接关闭侧栏再打开，数据 100% 保留 |
+| `AC-15` | M1–M5 | 代码审计 + 静态扫描 | 全仓无 `.pb`/`.pbtxt`/内部 SQLite 写操作代码 |
+| `AC-16` | M0–M5 | `node scripts/check-line-limits.mjs` | 退出码 `0`，全仓源码均 `<= 600` 行 |
+| `AC-17` | M5 | `agy plugin validate --strict` | 零错误；`ui://` HTML `< 1 MiB` |
+| `AC-18` | M0–M5 | 仓库隐私关键词扫描 + `git log` 核验 | 0 私有敏感词，提交作者不含内网工作邮箱 |

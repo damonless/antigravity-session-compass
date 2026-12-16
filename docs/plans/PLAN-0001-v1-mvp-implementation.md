@@ -1,24 +1,38 @@
-# PLAN-0001: Antigravity Session Compass V1.0 MVP 实施计划书
+# PLAN-0001 — V1.0 MVP 五阶段实施计划书
 
-- **文档状态**：`Proposed`（M0 蓝图待用户审阅确认后进入 M1 编码）
-- **基线范围**：覆盖 `01-PRD.md` 定义的 P0 + P1 全部能力（`AC-01` ~ `AC-18`）
+- **状态**：`Proposed`（M0 建仓与蓝图文档已完成，待用户审阅确认后启动 M1 编码）
+- **基线提交**：待 M0 初始提交回填
+- **目标版本**：`v1.0.0`
+- **关联文档**：[01-PRD](../01-PRD.md) · [02-ARCHITECTURE](../02-ARCHITECTURE.md) · [03-UX-INTERACTION](../03-UX-INTERACTION.md) · [ADR-0001](../adr/ADR-0001-case-b-compliant-writeback-and-dual-stage-naming.md)
 
 ---
 
-## 阶段路线图
+## 1. 阶段拆解与门禁路线图
 
-| 里程碑 | 核心交付 | 目标 Scope | 退出门禁 (GATE) |
+| 阶段 | 目标与交付物 | 主要涉及文件 | 量化退出门禁 |
 | :--- | :--- | :--- | :--- |
-| **M1：核心引擎底座** | `rules`（v2 规则 + 分支防黏连 + 标题合成）、`extract`（首问清洗 + `transcript.jsonl` 文件/单号抽取 + `projects/*.json`）、`index`（`node:sqlite` + FTS5 + 15 份快照 + `pending_jobs`）、`sync`（`ConversationService` 客户端 + `apply-sync.mjs` 人工锁闭环） | `rules`, `extract`, `index`, `sync` | L1 单测 + Mock `ConversationService` L2 集成测试全绿；`check-line-limits.mjs` 通过 |
-| **M2：自动改名闭环** | `hooks.json` + `stop-handler.ts`（四重门禁过滤 + Stage 1 自动立牌 + 防死循环）与真机首轮自动改名验证 | `hooks`, `plugin` | 真机新对话第 1 轮自动立牌；手改标题后锁定零覆写（`AC-01`, `AC-03`, `AC-04`） |
-| **M3：Stage 2 语义精修** | `ai` 模块（2A 会话内热上下文精修 + 2B `agy -p --model flash_lite --json-schema` 批量结构化精修）+ `schemas/stage2-refine.schema.json` | `ai`, `hooks` | 第 2–3 轮有实质产出时自动精修 1 次并回填 Tags 与 1 句人话结论（`AC-02`） |
-| **M4：MCP App 双面工作台** | `mcp`（stdio Server + `ui://compass/app.html` + `app-only` 工具）+ `ui`（`aux_pane` Pin Tab 趁热快改分流条 + `global` 全页 FTS5 检索/批量工作台/规则沙盒/快照回滚） | `mcp`, `ui`, `plugin` | 单文件 HTML `< 1 MiB`；明暗主题自适应；并发调用 `<= 4`；即写即存（`AC-08`~`AC-14`） |
-| **M5：打包验收与发布** | `plugin.json` / `mcp_config.json` / `assets/logo.svg`；`agy plugin validate --strict`；全量 `AC-01`~`AC-18` 实盘回归；`RELEASE-v1.0.0.md` 与 Milestone Tag `v1.0.0` | `plugin`, `tooling` | 18 项 `AC` 全绿 + 隐私扫描 0 命中 + 推送 GitHub |
+| **M0（已完成）** | 建仓、工程护栏、全套 V1.0 蓝图文档 | `AGENTS.md`、`.githooks/commit-msg`、`scripts/{validate-commit-msg,setup-git-hooks,check-line-limits}.mjs`、`docs/**`、`config/rename_rules.default.json` | Commit 守卫单测全绿、行数门禁通过、隐私扫描 0 命中 |
+| **M1：核心引擎** | 规则引擎（v2 兼容 + 防黏连分支）、Transcript/Project 提取器、`node:sqlite` FTS5 + 快照/队列库、`apply-sync.mjs` 与隐式人工锁 | `tsconfig.json`、`src/rules/**`、`src/extract/**`、`src/index/**`、`src/sync/**`、`scripts/apply-sync.mjs`、`test/{rules,extract,index,sync}/**` | `AC-03`、`AC-05`、`AC-06`、`AC-07`、`AC-11`、`AC-12`、`AC-15`、`AC-16` 自动化单测与 mock 集成全绿 |
+| **M2：Stage 1 自动闭环** | `Stop` Hook 四重防死循环门禁、Stage 1 零 Token 自动立牌与 `apply-sync.mjs` 串联、真机首轮验证 | `hooks.json`、`src/hooks/**`、`plugin.json`、`test/hooks/**` | `AC-01`、`AC-04` 集成测试全绿；真机新会话首轮自动更新左侧栏标题且手改不覆写 |
+| **M3：Stage 2 语义精修** | 2A 对话内零冷启动精修指令 + 2B `agy -p --model flash_lite --json-schema` 批量润色封装与超时容错 | `schemas/stage2-refine.schema.json`、`src/ai/**`、`test/ai/**` | `AC-02` 通过；非法输出/超时自动降级回规则标题不报错 |
+| **M4：MCP Server 与自适应 UI** | `stdio` MCP Server（`aux_pane` + `global` entrypoints、`visibility: ["app"]` 工具）、单文件 HTML 双面自适应 UI、主题同步与沙盒试跑 | `mcp_config.json`、`src/mcp/**`、`ui/**`、`test/mcp/**` | `AC-08`、`AC-09`、`AC-10`、`AC-13`、`AC-14` 验证通过；单文件 HTML `< 1 MiB`；单视图并发调用 `<= 4` |
+| **M5：真机验收与发布** | 插件打包脚本、全量 `AC-01`~`AC-18` 真机验收、`agy plugin validate --strict`、补齐 `docs/releases/RELEASE-v1.0.0.md` 与 Annotated Tag `v1.0.0` | `scripts/install-plugin.mjs`、`docs/releases/RELEASE-v1.0.0.md` | `AC-01`~`AC-18` 100% 签字绿灯；推送 GitHub 远端 |
 
 ---
 
-## 回滚与风险控制
+## 2. 风险与回滚预案
 
-- 每个里程碑按单逻辑提交推进，均受 `.githooks/commit-msg` 与 `check-line-limits.mjs` 守卫；
-- M2/M4 真机验证前均先在临时测试会话校验，不污染既有工作会话标题；
-- 若真机实测 `app.sendMessage` 体验需要静默后台化，可在 M4 结束后评估 `target: "new"` 参数，不阻塞 M1–M4 主干交付。
+| 风险项 | 缓解策略 | 回滚策略 |
+| :--- | :--- | :--- |
+| **`aux_pane` 中 `app.sendMessage` 写回对主对话的视觉干扰** | M4 实测对比 `target: "new"` 后台静默会话与当前会话触发的真实体感，择优设为默认。 | 可随时切回纯队列模式（由 `/compass-sync` 或下一轮顺带排空），不影响已落盘数据结构。 |
+| **`Stop` Hook 触发的额外同步步造成权限弹窗** | 提供精确到单脚本路径的窄白名单建议命令（`command(node *apply-sync.mjs*)`），用户确认一次后长期静默。 | 在插件页一键禁用插件或将 `hooks.json` 置 `enabled: false` 即刻恢复原状。 |
+| **高频写入下的 `index.db` 锁竞争** | 开启 `PRAGMA journal_mode = WAL` 与 `busy_timeout = 3000`，仅单写事务更新并短连接释放。 | `index.db` 为可重建本地索引，删除后下次同步即可从 `ConversationService` + `transcript.jsonl` 重建。 |
+
+---
+
+## 3. 审阅检查点（启动 M1 前确认）
+
+请确认以下三项无异议后即可启动 `M1`：
+1. 标题默认语法 `【<项目> · <分支>】<动作> <核心对象/单号>` 是否符合你的日常扫视与 `Ctrl+K` 习惯？
+2. `M1`–`M5` 分期与 `AC-01`~`AC-18` 门禁是否需要增删条目？
+3. `M1` 启用 TypeScript strict（编译到 `dist/`）+ 零多余运行时依赖方案是否确认？

@@ -1,44 +1,47 @@
-# ADR-0001: 采纳 Case B 合规写回与双阶段自动命名架构
+# ADR-0001 — 采用 Case B 合规写回与两阶段自动命名架构
 
-- **状态**：Accepted（基于 2026-12-15 `GATE-0` 实盘探测结论）
-- **关联 Scope**：`hooks`, `sync`, `mcp`, `ai`, `ui`
-
----
-
-## 1. 上下文与问题
-
-旧版工具通过逆向写入 `.pb` / `.pbtxt` / `conversation_summaries.db` 改名，在 Antigravity 2.0 中不仅脆性极高，且与宿主内存态冲突。`GATE-0` 实盘探测进一步确认了两项硬约束：
-1. Antigravity `stdio` MCP Server 与 `hooks.json` 子进程均**不继承** `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`；
-2. 宿主 MCP `initialize` **未声明 `sampling`** 能力，但 Agent `run_command` 沙箱拥有完整的 `ConversationService` 环境变量，且本机 `agy -p --output-format json --json-schema` 可用。
+- **状态**：Accepted
+- **日期**：2026-12-16
+- **决策锚点**：`[case-b-compliant-writeback]`、`[dual-stage-auto-naming]`、`[implicit-human-lock]`
 
 ---
 
-## 2. 决策
+## 1. 背景与实证上下文（`GATE-0`）
 
-1. **Case B 合规写回通道 (`[case-b-compliant-writeback]`)**：
-   - 严禁私改内部 `.pb`/`.pbtxt`/SQLite；
-   - `Stop` Hook 与 `aux_pane` UI 将变更意图写入 `${PLUGIN_DATA}` 的 `pending_jobs` 后，委托会话内 Agent 执行 1 条确定性命令 `node "<PLUGIN_ROOT>/scripts/apply-sync.mjs" --job "<jobId>"`，通过官方 `ConversationService/UpdateConversation` 完成写回与索引回刷。
-2. **两阶段自动命名 (`[dual-stage-auto-rename]`)**：
-   - Stage 1 在第 1 轮空闲结束同步用零 Token 规则立牌；
-   - Stage 2 在第 2–3 轮或出现实质文件/单号信号时精修（对话内热上下文 2A + 批量异步 `agy -p` 2B），绝不在同步 Hook 中阻塞调用 LLM。
-3. **隐式人工锁 (`[implicit-human-lock]`)**：
-   - `apply-sync.mjs` 写回前必先比对远端 `annotations.title` 与本地 `last_auto_title`，不一致即永久锁定。
+在 Antigravity `hub-2.40.1`（Windows）上执行临时只读插件 `gate0-spike` 实测，得到以下不可绕过的平台硬事实：
+
+1. 插件的 `stdio` MCP Server 仅继承 `PLUGIN_ROOT` 与 `PLUGIN_DATA`，**不继承** `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`。
+2. 插件的 `hooks.json` 命令钩子仅继承 `ANTIGRAVITY_CONVERSATION_ID`、`PLUGIN_ROOT`、`PLUGIN_DATA`，同样**不继承** LS 地址与 CSRF 凭据；但 `stdin` 完整提供 `conversationId`、`rootConversationId`、`transcriptPath`、`workspacePaths`、`terminationReason`、`fullyIdle`、`continuationActive`。
+3. 宿主 `initialize` 声明支持 `io.modelcontextprotocol/ui` 与 `com.google.antigravity/ui`（`aux_pane`、`global`、`file`），**未声明 `sampling`**。
+4. 仅 Agent 会话内 `run_command` 拥有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，可直连官方 `product.v1.ConversationService/{ListConversations,GetConversation,UpdateConversation}`。
+5. `agy.exe` 支持无头模型调用 `agy -p --model <id> --output-format json --json-schema <path> --disable-slash-commands`。
 
 ---
 
-## 3. 被否决的备选方案
+## 2. 架构决策
 
-| 备选方案 | 否决原因 |
+1. **采用 Case B 唯一合规写回通道（`apply-sync.mjs`）**：
+   - Hook 与 MCP Server 仅负责本地读盘（`transcript.jsonl`、`projects/*.json`、`index.db`）和将变更写入 `${PLUGIN_DATA}` 待执行队列；
+   - 所有对 Antigravity 会话的写操作（改名、置顶、标星、归档、打标、回滚）统一通过 `run_command` 调用确定性 Node 22 脚本 `scripts/apply-sync.mjs`，经官方 `ConversationService` 完成写回与缓存同步。
+2. **采用两阶段自动命名 + 隐式人工锁**：
+   - Stage 1（第 1 轮 `Stop` Hook）：`<100 ms` 零 Token 规则引擎立即立牌；
+   - Stage 2（第 2–3 轮或实质文件/单号信号）：最多触发 1 次精修（在线热上下文 2A 或 `agy -p` 无头批量 2B）；
+   - 写前比对 `live_title === last_auto_title`，任何人工修改即自动永久锁定。
+
+---
+
+## 3. 已否决的替代方案
+
+| 否决方案 | 否决原因 |
 | :--- | :--- |
-| **继续逆向读写 `.pb` / 内部 SQLite** | 违反官方合规边界，宿主内存覆盖与 schema 漂移风险极高。 |
-| **纯手动 MCP App（无自动 Hook）** | 无法做到“新会话自动改名”，违背核心产品诉求。 |
-| **在 `Stop` Hook 中同步阻塞调用 `agy -p`** | Hook 默认 30s 超时且阻塞每轮主循环，会导致对话卡顿。 |
-| **首期强制依赖 Sidecar daemon** | Sidecar 新建默认禁用，须用户手工去 `sidecar://dashboard` 开启且 Windows 沙箱行为未完全透明，不如标准插件开箱即用。 |
+| **直接读写 `.pb` / `.pbtxt` / 内部 SQLite** | 强耦合私有二进制布局，易在版本升级时损坏项目归属，且绕过 LS 内存缓存导致侧栏不同步。 |
+| **仅做手动 MCP App（无自动触发）** | 违背核心价值——每次对话结束仍需人工操作，无法持续维持侧栏整洁与索引完备。 |
+| **在同步 `Stop` Hook 中直接阻塞调 `agy -p`** | Hook 同步阻塞 Agent 主循环（默认 30s 超时），每次停顿等待数秒模型冷启动严重劣化对话手感。 |
 
 ---
 
-## 4. 后果与长期不变量
+## 4. 长期不变量
 
-- 插件装上即可用，无需修改宿主全局 `config.json`；
-- 唯一可控代价：Stage 1/2 触发自动同步时，该轮末尾会由 Agent 执行 1 次极轻量的 `apply-sync.mjs` 命令（可通过 Antigravity 命令白名单配置为免确认静默执行）；
-- 未来若 Antigravity 开放 MCP Server 直连 `ConversationService` 凭据，只需替换 `sync-runner.ts` 调用方，其余 5 个子系统零改动。
+- `[official-writeback-only]`：全仓禁止任何直接修改 Antigravity 内部存储文件的代码。
+- `[top-level-only-hooks]`：Hook 仅在顶层会话正常空闲结束且非 `continuationActive` 时触发。
+- `[implicit-human-lock]`：自动改名不得覆盖任何经过用户手动修改的标题。
