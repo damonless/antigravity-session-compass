@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-session-compass",
+  "displayName": "Antigravity Session Compass",
+  "version": "0.1.0",
+  "description": "Two-stage automatic session renaming, fresh-memory 1-second triage, and local FTS5 cross-dimensional session indexing for Antigravity.",
+  "author": {
+    "name": "damonless",
+    "url": "https://github.com/damonless"
+  },
+  "homepage": "https://github.com/damonless/antigravity-session-compass",
+  "repository": "https://github.com/damonless/antigravity-session-compass",
+  "suggestedPrompts": [
+    "Search past sessions by branch, file, or ticket ID",
+    "Review and batch-rename recent sessions"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "session-compass-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --no-warnings dist/hooks/stop-handler.js",
+        "timeout": 10
+      }
+    ]
+  }
+}
