@@ -8,9 +8,14 @@
     "node": ">=22.5.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.json",
     "test": "node --test \"test/**/*.test.mjs\"",
     "check:lines": "node scripts/check-line-limits.mjs",
     "hooks:setup": "node scripts/setup-git-hooks.mjs",
-    "check": "node scripts/check-line-limits.mjs && node --test \"test/**/*.test.mjs\""
+    "check": "tsc -p tsconfig.json && node scripts/check-line-limits.mjs && node --test \"test/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
   }
 }
