@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-session-compass",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity 2.0 MCP App + Lifecycle Hook plugin for two-stage automatic session renaming, fresh-memory triage, and FTS5 cross-dimensional session indexing.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "check:lines": "node scripts/check-line-limits.mjs",
+    "hooks:setup": "node scripts/setup-git-hooks.mjs",
+    "check": "node scripts/check-line-limits.mjs && node --test \"test/**/*.test.mjs\""
+  }
+}
