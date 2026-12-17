@@ -39,9 +39,15 @@ flowchart LR
 
 ---
 
-## 当前状态
+## 快速开始（`v1.0.0`）
 
-- **阶段**：`M0`（建仓、工程治理与 V1.0 全套设计蓝图已就绪，待蓝图审阅拍板后进入 `M1` 核心引擎编码）。
-- **前置检查**：
+- **运行环境**：`Node >= 22.5`（ESM）+ `Antigravity 2.0`（Windows PowerShell 优先使用 `npm.cmd`）。
+- **构建与安装**：
+  - `npm.cmd run build`
+  - `npm.cmd run plugin:install`（内部执行 `node scripts/install-plugin.mjs --validate`）
+- **安全卸载**：
+  - `npm.cmd run plugin:uninstall`（内部执行 `node scripts/install-plugin.mjs --uninstall`）
+- **本地门禁校验**：
   - `node scripts/check-line-limits.mjs`
   - `node --test "test/**/*.test.mjs"`
+- **发布说明**：参见 [RELEASE-v1.0.0](docs/releases/RELEASE-v1.0.0.md)（含 `AC-01`~`AC-18` 验证矩阵与窄白名单提示 `command(node *apply-sync.mjs*)`）。

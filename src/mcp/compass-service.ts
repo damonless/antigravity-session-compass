@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { refineSessionsBatch } from '../ai/agy-refiner.js';
 import type { Stage2RefineInput } from '../ai/stage2-prompt.js';
-import { buildApplySyncCommand } from '../hooks/stop-handler.js';
 import { CompassStore, type SessionRecord, type SnapshotEntry } from '../index/store.js';
 import { DEFAULT_RULES, importLegacyRules as importLegacyRulesFile, loadRulesFromFile, parseRulesJson, writeRulesAtomic } from '../rules/rules-loader.js';
 import { cleanPromptText, isLowValuePrompt, synthesizeTitle } from '../rules/title-synthesizer.js';
@@ -54,6 +53,20 @@ function buildSyncCommands(pluginRoot: string, dataDir: string): { drainCommand:
     drainCommand: `node "${scriptPosix}" --drain --data-dir "${dataDirPosix}"`,
     refreshCommand: `node "${scriptPosix}" --refresh-only --data-dir "${dataDirPosix}"`,
   };
+}
+
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function buildJobSyncCommand(pluginRoot: string, dataDir: string, jobId: string): string {
+  if (!SAFE_JOB_ID_RE.test(jobId)) {
+    throw new Error(`Invalid jobId "${jobId}" for apply-sync command.`);
+  }
+  const scriptPosix = toPosixPath(path.join(pluginRoot, 'scripts', 'apply-sync.mjs'));
+  const dataDirPosix = toPosixPath(dataDir);
+  if (scriptPosix.includes('"') || dataDirPosix.includes('"')) {
+    throw new Error('Resolved paths for apply-sync command must not contain double quotes.');
+  }
+  return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"`;
 }
 
 function synthesizeForSession(session: SessionRecord, rules: RenameRulesConfig): SynthesizeResult {
@@ -297,7 +310,7 @@ export class CompassService {
       return {
         ok: true,
         jobId,
-        command: buildApplySyncCommand(this.pluginRoot, this.dataDir, jobId),
+        command: buildJobSyncCommand(this.pluginRoot, this.dataDir, jobId),
         drainCommand: this.syncCommands.drainCommand,
         itemCount: payload.items.length,
         pendingCount: store.listPendingJobs().length,
