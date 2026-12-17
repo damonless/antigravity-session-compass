@@ -1,6 +1,6 @@
 # PLAN-0001 — V1.0 MVP 五阶段实施计划书
 
-- **状态**：`In Progress`（M0 已推送、M1 核心引擎已验收通过、M2/M3 L2 自动化集成已通过待 L3 真机验收）
+- **状态**：`In Progress`（M0–M1 已验收，M2/M3/M4 L2 自动化集成已就绪，待 M5 打包与 L3 真机验收）
 - **基线提交**：`ce9d349`（M0 建仓与蓝图）
 - **目标版本**：`v1.0.0`
 - **关联文档**：[01-PRD](../01-PRD.md) · [02-ARCHITECTURE](../02-ARCHITECTURE.md) · [03-UX-INTERACTION](../03-UX-INTERACTION.md) · [ADR-0001](../adr/ADR-0001-case-b-compliant-writeback-and-dual-stage-naming.md)
@@ -15,7 +15,7 @@
 | **M1：核心引擎（已完成）** | 规则引擎（v2 兼容 + 防黏连分支）、Transcript/Project 提取器、`node:sqlite` FTS5 + 快照/队列库、`apply-sync.mjs` 与隐式人工锁 | `tsconfig.json`、`src/rules/**`、`src/extract/**`、`src/index/**`、`src/sync/**`、`scripts/apply-sync.mjs`、`test/{rules,extract,index,sync}/**` | `AC-03`、`AC-05`、`AC-06`、`AC-07`、`AC-11`、`AC-12`、`AC-15`、`AC-16` 自动化单测与 mock 集成全绿（22/22 passed，max 408 行） |
 | **M2：Stage 1 自动闭环（L2 已就绪，待 L3 真机验收）** | `Stop` Hook 四重防死循环门禁、Stage 1 零 Token 自动立牌与 `apply-sync.mjs` 串联 | `hooks.json`、`src/hooks/**`、`plugin.json`、`test/hooks/**` | `AC-01`、`AC-03`、`AC-04`、`AC-06` L2 集成全绿（全套 26/26 passed，M2 新增 4/4，`stop-handler.ts` 261 行，max 408 行）；真机新会话首轮改名待 L3 验证 |
 | **M3：Stage 2 语义精修（L2 已就绪，待 L3 真机验收）** | 2A 对话内零冷启动精修指令 + 2B `agy -p --model gemini-4-hydrogen-low --json-schema` 批量润色封装、防递归门禁与超时容错 | `schemas/stage2-refine.schema.json`、`src/ai/**`、`src/hooks/stop-handler.ts`、`test/ai/**`、`test/hooks/stop-hook.test.mjs` | `AC-02` L2 验证通过（全套 31/31 passed，M3 新增 5/5；`stop-handler.ts` 324 行，max 408 行）；非法输出/超时自动降级回规则标题不报错 |
-| **M4：MCP Server 与自适应 UI** | `stdio` MCP Server（`aux_pane` + `global` entrypoints、`visibility: ["app"]` 工具）、单文件 HTML 双面自适应 UI、主题同步与沙盒试跑 | `mcp_config.json`、`src/mcp/**`、`ui/**`、`test/mcp/**` | `AC-08`、`AC-09`、`AC-10`、`AC-13`、`AC-14` 验证通过；单文件 HTML `< 1 MiB`；单视图并发调用 `<= 4` |
+| **M4：MCP Server 与自适应 UI（L2 已就绪，待 L3 真机验收）** | `stdio` MCP Server（`aux_pane` + `global` entrypoints、`visibility: ["app"]` 工具）、单文件 HTML 双面自适应 UI、主题同步与沙盒试跑 | `mcp_config.json`、`scripts/build-ui.mjs`、`src/mcp/**`、`ui/**`、`test/mcp/**` | `AC-08`~`AC-14` L2 集成全绿（全套 36/36 passed，M4 新增 5/5；`dist/ui/app.html` 341.68 KiB `< 1 MiB`；27 文件 max 437 行；`agy plugin validate --strict` 0 errors/0 warnings）；真机侧栏/明暗主题待 L3 验证 |
 | **M5：真机验收与发布** | 插件打包脚本、全量 `AC-01`~`AC-18` 真机验收、`agy plugin validate --strict`、补齐 `docs/releases/RELEASE-v1.0.0.md` 与 Annotated Tag `v1.0.0` | `scripts/install-plugin.mjs`、`docs/releases/RELEASE-v1.0.0.md` | `AC-01`~`AC-18` 100% 签字绿灯；推送 GitHub 远端 |
 
 ---

@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-session-compass",
+  "name": "session-compass",
   "displayName": "Antigravity Session Compass",
   "version": "0.1.0",
   "description": "Two-stage automatic session renaming, fresh-memory 1-second triage, and local FTS5 cross-dimensional session indexing for Antigravity.",
