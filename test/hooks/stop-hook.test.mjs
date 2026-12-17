@@ -477,3 +477,111 @@ test('Group 4 (E2E Case B + AC-03 + fail-open): CLI Stop -> apply-sync -> human 
     await mock.close();
   }
 });
+
+test('Group 5 (AC-02): Stage 2A refinement, anti-recursion, once-per-session, and E2E sync', async () => {
+  const tmpDir = makeTempDir('compass-stop-g5-');
+  const mock = await startMockLsServer([{
+    id: 'conv-s2-e2e',
+    metadata: { projectId: 'proj-s2' },
+    annotations: { title: 'New Conversation', tags: [] },
+    state: { summary: 'New Conversation', updateTime: '2026-12-16T06:00:00Z' },
+  }]);
+
+  try {
+    const dataDir = path.join(tmpDir, 'data');
+    const projectsDir = path.join(tmpDir, 'projects');
+    const repoDir = path.join(tmpDir, 'payments-api');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/feat/auth\n', 'utf8');
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+    const baseOpts = { pluginRoot: process.cwd(), dataDir, projectsDir, env: {} };
+    const runSync = (extraArgs) => execFileAsync('node', ['scripts/apply-sync.mjs', '--data-dir', dataDir, ...extraArgs], {
+      cwd: process.cwd(),
+      env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: mock.address, ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token' },
+      encoding: 'utf8',
+    });
+    const baseInput = {
+      conversationId: 'conv-s2-e2e',
+      rootConversationId: 'conv-s2-e2e',
+      transcriptPath,
+      workspacePaths: [`file:///${repoDir.replace(/\\/g, '/')}`],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+    };
+
+    // 5.1 Anti-recursion: COMPASS_INTERNAL_REFINE=1 returns {} without touching DB.
+    assert.equal(shouldHandleStopEvent(baseInput, { COMPASS_INTERNAL_REFINE: '1' }), false);
+    assert.deepEqual(handleStopEvent(baseInput, { ...baseOpts, env: { COMPASS_INTERNAL_REFINE: '1' } }), {});
+    assert.equal(fs.existsSync(path.join(dataDir, 'index.db')), false);
+
+    // Pre-init DB & execute Turn 1 Stage 1 + apply-sync so liveTitle === lastAutoTitle.
+    new CompassStore(path.join(dataDir, 'index.db')).close();
+    writeTranscript(transcriptPath, [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复登录令牌校验' }]);
+    const s1Out = handleStopEvent(baseInput, { ...baseOpts, now: () => 1700000010000 });
+    assert.equal(s1Out.decision, 'continue');
+    await runSync(['--job', s1Out.reason.match(/--job\s+([A-Za-z0-9_-]+)/)[1]]);
+    const stage1Title = mock.convMap.get('conv-s2-e2e').annotations.title;
+
+    // 5.2 Turn 2 on Stage 1 with no files/entities returns {} and keeps stage === 1.
+    writeTranscript(transcriptPath, [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复登录令牌校验' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'Checked logic.' },
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '继续' },
+    ]);
+    assert.deepEqual(handleStopEvent({ ...baseInput, lastUserInput: '继续' }, baseOpts), {});
+    const store1 = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      assert.equal(store1.getSession('conv-s2-e2e')?.stage, 1);
+      assert.equal(store1.listPendingJobs().length, 0);
+    } finally { store1.close(); }
+
+    // 5.3 Turn 2 with touched file & ticket triggers Stage 2A (<100ms) without mutating lastAutoTitle.
+    writeTranscript(transcriptPath, [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '修复登录令牌校验' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'Updated src/auth/token.ts for PROJ-204.' },
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '确认完成 PROJ-204' },
+    ]);
+    const t0 = performance.now();
+    const s2Out = handleStopEvent({ ...baseInput, lastUserInput: '确认完成 PROJ-204' }, { ...baseOpts, now: () => 1700000020000 });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 100, `Expected Stage 2A < 100ms, got ${elapsedMs.toFixed(2)}ms`);
+    assert.deepEqual(Object.keys(s2Out).sort(), ['decision', 'reason']);
+    assert.equal(s2Out.decision, 'continue');
+    for (const flag of ['--stage 2', '--title', '--tags', '--outcome']) {
+      assert.ok(s2Out.reason.includes(flag), `Missing ${flag} in Stage 2A reason`);
+    }
+    const s2JobId = s2Out.reason.match(/--job\s+(stage2-[A-Za-z0-9_-]+)/)?.[1];
+    assert.ok(s2JobId);
+
+    // 5.4 Turn 3 on stage === 2 returns {} (once per session).
+    assert.deepEqual(handleStopEvent({ ...baseInput, lastUserInput: '再来一轮' }, baseOpts), {});
+    const store2 = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      assert.equal(store2.getSession('conv-s2-e2e')?.stage, 2);
+      assert.equal(store2.getSession('conv-s2-e2e')?.lastAutoTitle, stage1Title);
+      assert.equal(store2.listPendingJobs().length, 1);
+    } finally { store2.close(); }
+
+    // 5.5 E2E apply-sync --stage 2 updates remote title+tags, FTS5 outcome, and locked Stage 1 skips Stage 2A.
+    const refinedTitle = '【payments-api · feat/auth】修复 令牌刷新校验 PROJ-204';
+    const { stdout: syncOut } = await runSync([
+      '--job', s2JobId, '--stage', '2', '--title', refinedTitle, '--tags', 'oauth2,PROJ-204', '--outcome', '完成令牌刷新校验与防重放加固',
+    ]);
+    assert.equal(JSON.parse(syncOut).updated, 1);
+    assert.equal(mock.convMap.get('conv-s2-e2e').annotations.title, refinedTitle);
+    assert.deepEqual(mock.convMap.get('conv-s2-e2e').annotations.tags, ['oauth2', 'PROJ-204']);
+
+    const store3 = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      assert.equal(store3.getSession('conv-s2-e2e')?.stage, 2);
+      assert.equal(store3.searchSessions('防重放加固')[0]?.conversationId, 'conv-s2-e2e');
+      store3.upsertSession({ conversationId: 'conv-s2-locked', stage: 1, locked: true, liveTitle: '【custom】人工锁定' });
+    } finally { store3.close(); }
+    assert.deepEqual(handleStopEvent({ ...baseInput, conversationId: 'conv-s2-locked', rootConversationId: 'conv-s2-locked', lastUserInput: 'PROJ-204' }, baseOpts), {});
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await mock.close();
+  }
+});

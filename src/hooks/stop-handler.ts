@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildStage2AContinuationReason, hasStage2Signal } from '../ai/stage2-prompt.js';
 import { decodeFileUriToPath, loadProjectRegistry, type ProjectInfo } from '../extract/project-registry.js';
 import { extractTranscriptSignals, readGitHeadBranch } from '../extract/transcript-extractor.js';
 import { CompassStore } from '../index/store.js';
@@ -57,8 +58,9 @@ function toCompareKey(posixPath: string): string {
   return process.platform === 'win32' ? posixPath.toLowerCase() : posixPath;
 }
 
-/** Four-gate anti-loop & subagent isolation check for Antigravity Stop hooks. */
+/** Five-gate anti-loop, anti-recursion & subagent isolation check for Antigravity Stop hooks. */
 export function shouldHandleStopEvent(input: StopHookInput, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.COMPASS_INTERNAL_REFINE === '1') return false;
   const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
   const rootConversationId = input.rootConversationId?.trim() || '';
   if (!conversationId || !rootConversationId || conversationId !== rootConversationId) return false;
@@ -127,7 +129,45 @@ export function buildApplySyncCommand(
   return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"`;
 }
 
-/** Evaluate a Stop event and enqueue Stage 1 auto-rename when eligible. */
+function enqueueStageJob(
+  store: CompassStore,
+  stage: 1 | 2,
+  params: {
+    jobId: string;
+    preserveExistingTag: boolean;
+    title: string;
+    baseSession: {
+      conversationId: string;
+      projectName: string | null;
+      gitBranch: string | null;
+      firstPrompt: string | null;
+      touchedFiles: string[];
+      entities: string[];
+    };
+  }
+): void {
+  const { baseSession } = params;
+  const jobPayload: SyncJobPayload = {
+    jobId: params.jobId,
+    kind: 'auto-rename',
+    preserveExistingTag: params.preserveExistingTag,
+    items: [{
+      conversationId: baseSession.conversationId,
+      annotations: { title: params.title },
+      stage,
+      ...(baseSession.projectName ? { projectName: baseSession.projectName } : {}),
+      ...(baseSession.gitBranch ? { gitBranch: baseSession.gitBranch } : {}),
+      touchedFiles: baseSession.touchedFiles,
+      entities: baseSession.entities,
+      ...(baseSession.firstPrompt ? { firstPrompt: baseSession.firstPrompt } : {}),
+    }],
+  };
+  store.enqueueJob(params.jobId, jobPayload);
+  // Defer lastAutoTitle / liveTitle writes to apply-sync.mjs after ConversationService succeeds.
+  store.upsertSession({ ...baseSession, stage });
+}
+
+/** Evaluate a Stop event and enqueue Stage 1 / Stage 2A auto-rename when eligible. */
 export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptions): StopHookOutput {
   const env = options?.env ?? process.env;
   if (!shouldHandleStopEvent(input, env)) return {};
@@ -141,7 +181,8 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
   const store = new CompassStore(path.join(dataDir, 'index.db'));
   try {
     const existing = store.getSession(conversationId);
-    if (existing?.locked || (existing && existing.stage >= 1)) return {};
+    if (existing?.locked || (existing && existing.stage >= 2)) return {};
+    const isStage2Candidate = existing?.stage === 1;
 
     const { rules } = loadRulesFromFile(path.join(dataDir, 'rename_rules.json'));
     const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
@@ -156,12 +197,14 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
         : (signals.firstUserPrompt || input.lastUserInput || '');
     const userTurnCount = Math.max(signals.userTurnCount, effectivePrompt.trim() ? 1 : 0);
 
+    // Stage 1's synced title equals lastAutoTitle; exclude it so Stage 2A does not mistake it for a manual lock.
+    const isOwnAutoTitle = Boolean(existing?.lastAutoTitle && existing?.liveTitle === existing.lastAutoTitle);
     const synth = synthesizeTitle(
       {
         conversationId,
         projectName: wsCtx.projectName,
         gitBranchHint: wsCtx.gitBranchHint,
-        currentTitle: existing?.liveTitle ?? null,
+        currentTitle: isOwnAutoTitle ? null : (existing?.liveTitle ?? null),
         firstPrompt: effectivePrompt,
         userTurnCount,
         touchedFiles: signals.touchedFiles,
@@ -181,6 +224,41 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       touchedFiles: signals.touchedFiles,
       entities: signals.entities,
     };
+    const convSlug = conversationId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'conv';
+    const stamp = (options?.now?.() ?? Date.now()).toString(36);
+
+    if (isStage2Candidate) {
+      if (!hasStage2Signal({
+        userTurnCount,
+        touchedFiles: signals.touchedFiles,
+        entities: signals.entities,
+        lastUserInput: input.lastUserInput,
+      })) {
+        store.upsertSession({ ...baseSession, stage: 1 });
+        return {};
+      }
+      if (synth.preservedExisting) {
+        store.upsertSession({ ...baseSession, stage: 2, locked: true });
+        return {};
+      }
+      const jobId = `stage2-${convSlug}-${stamp}`;
+      enqueueStageJob(store, 2, {
+        jobId,
+        preserveExistingTag: rules.preserveExistingTag,
+        title: synth.title,
+        baseSession,
+      });
+      return {
+        decision: 'continue',
+        reason: buildStage2AContinuationReason({
+          command: buildApplySyncCommand(pluginRoot, dataDir, jobId),
+          fallbackTitle: synth.title,
+          prefix: synth.prefix,
+          touchedFiles: signals.touchedFiles,
+          entities: signals.entities,
+        }),
+      };
+    }
 
     if (synth.isLowValue) {
       store.upsertSession({ ...baseSession, stage: 0 });
@@ -191,28 +269,13 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       return {};
     }
 
-    const convSlug = conversationId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'conv';
-    const stamp = (options?.now?.() ?? Date.now()).toString(36);
     const jobId = `stage1-${convSlug}-${stamp}`;
-    const jobPayload: SyncJobPayload = {
+    enqueueStageJob(store, 1, {
       jobId,
-      kind: 'auto-rename',
       preserveExistingTag: rules.preserveExistingTag,
-      items: [{
-        conversationId,
-        annotations: { title: synth.title },
-        stage: 1,
-        ...(wsCtx.projectName ? { projectName: wsCtx.projectName } : {}),
-        ...(effectiveBranch ? { gitBranch: effectiveBranch } : {}),
-        touchedFiles: signals.touchedFiles,
-        entities: signals.entities,
-        ...(cleanedPrompt ? { firstPrompt: cleanedPrompt } : {}),
-      }],
-    };
-
-    store.enqueueJob(jobId, jobPayload);
-    // Defer lastAutoTitle / liveTitle writes to apply-sync.mjs after ConversationService succeeds.
-    store.upsertSession({ ...baseSession, stage: 1 });
+      title: synth.title,
+      baseSession,
+    });
 
     const cmd = buildApplySyncCommand(pluginRoot, dataDir, jobId);
     return {
