@@ -6,6 +6,7 @@ import { decodeFileUriToPath, loadProjectRegistry, type ProjectInfo } from '../e
 import { extractTranscriptSignals, readGitHeadBranch } from '../extract/transcript-extractor.js';
 import { CompassStore } from '../index/store.js';
 import { loadRulesFromFile } from '../rules/rules-loader.js';
+import { resolveEffectiveBranch } from '../rules/branch-guard.js';
 import { cleanPromptText, isLowValuePrompt, synthesizeTitle } from '../rules/title-synthesizer.js';
 import type { SyncJobPayload } from '../sync/sync-executor.js';
 
@@ -26,9 +27,27 @@ export interface StopHookInput {
   continuationActive?: boolean;
 }
 
+export interface PreInvocationHookInput {
+  invocationNum?: number;
+  initialNumSteps?: number;
+  conversationId?: string;
+  rootConversationId?: string;
+  transcriptPath?: string;
+  artifactDirectoryPath?: string;
+  workspacePaths?: string[];
+  modelName?: string;
+  lastUserInput?: string;
+  hookEventName?: string;
+  cwd?: string;
+}
+
 export type StopHookOutput =
   | Record<string, never>
   | { decision: 'continue'; reason: string };
+
+export type PreInvocationHookOutput =
+  | Record<string, never>
+  | { injectSteps: Array<{ systemMessage: { systemMessage: string } }> };
 
 export interface StopHandlerOptions {
   pluginRoot?: string;
@@ -66,6 +85,20 @@ export function shouldHandleStopEvent(input: StopHookInput, env: NodeJS.ProcessE
   if (!conversationId || !rootConversationId || conversationId !== rootConversationId) return false;
   if (input.terminationReason !== 'NO_TOOL_CALL' || Boolean(input.error?.trim())) return false;
   return input.fullyIdle === true && input.continuationActive !== true;
+}
+
+/** Five-gate anti-recursion, turn-start, & subagent isolation check for PreInvocation hooks. */
+export function shouldHandlePreInvocationEvent(
+  input: PreInvocationHookInput,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (env.COMPASS_INTERNAL_REFINE === '1') return false;
+  if (input.invocationNum !== 0) return false;
+  const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
+  if (!conversationId) return false;
+  const rootConversationId = input.rootConversationId?.trim() || '';
+  if (rootConversationId && rootConversationId !== conversationId) return false;
+  return Boolean(input.lastUserInput?.trim() || input.transcriptPath?.trim());
 }
 
 /** Resolve primary workspace path, registered project info, and git branch hint. */
@@ -167,17 +200,28 @@ function enqueueStageJob(
   store.upsertSession({ ...baseSession, stage });
 }
 
-/** Evaluate a Stop event and enqueue Stage 1 / Stage 2A auto-rename when eligible. */
-export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptions): StopHookOutput {
-  const env = options?.env ?? process.env;
-  if (!shouldHandleStopEvent(input, env)) return {};
+function mergeUniqueStrings(existing: string[] | undefined, incoming: string[]): string[] {
+  return Array.from(new Set([...(existing ?? []), ...incoming]));
+}
 
-  const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
+function resolveHookPaths(options?: StopHandlerOptions) {
+  const env = options?.env ?? process.env;
   const defaultPluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   const pluginRoot = options?.pluginRoot ?? (env.PLUGIN_ROOT?.trim() || defaultPluginRoot);
   const dataDir = options?.dataDir ?? (env.PLUGIN_DATA?.trim() || path.join(pluginRoot, '.compass-data'));
   const projectsDir = options?.projectsDir ?? path.join(os.homedir(), '.gemini', 'config', 'projects');
+  return { env, pluginRoot, dataDir, projectsDir };
+}
 
+/** Evaluate a PreInvocation(invocationNum=0) event and inject Stage 1 / Stage 2A silent sync instructions. */
+export function handlePreInvocationEvent(
+  input: PreInvocationHookInput,
+  options?: StopHandlerOptions
+): PreInvocationHookOutput {
+  const { env, pluginRoot, dataDir, projectsDir } = resolveHookPaths(options);
+  if (!shouldHandlePreInvocationEvent(input, env)) return {};
+
+  const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
   const store = new CompassStore(path.join(dataDir, 'index.db'));
   try {
     const existing = store.getSession(conversationId);
@@ -187,6 +231,8 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
     const { rules } = loadRulesFromFile(path.join(dataDir, 'rename_rules.json'));
     const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
     const signals = extractTranscriptSignals(input.transcriptPath);
+    const mergedFiles = mergeUniqueStrings(existing?.touchedFiles, signals.touchedFiles);
+    const mergedEntities = mergeUniqueStrings(existing?.entities, signals.entities);
 
     const cleanedFirst = cleanPromptText(signals.firstUserPrompt);
     const cleanedLast = cleanPromptText(input.lastUserInput);
@@ -195,9 +241,12 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       firstIsLow && cleanedLast && !isLowValuePrompt(cleanedLast, 1)
         ? input.lastUserInput!
         : (signals.firstUserPrompt || input.lastUserInput || '');
-    const userTurnCount = Math.max(signals.userTurnCount, effectivePrompt.trim() ? 1 : 0);
+    const userTurnCount = Math.max(
+      signals.userTurnCount,
+      isStage2Candidate ? signals.modelTurnCount + 1 : 0,
+      effectivePrompt.trim() ? (isStage2Candidate ? 2 : 1) : 0
+    );
 
-    // Stage 1's synced title equals lastAutoTitle; exclude it so Stage 2A does not mistake it for a manual lock.
     const isOwnAutoTitle = Boolean(existing?.lastAutoTitle && existing?.liveTitle === existing.lastAutoTitle);
     const synth = synthesizeTitle(
       {
@@ -207,8 +256,8 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
         currentTitle: isOwnAutoTitle ? null : (existing?.liveTitle ?? null),
         firstPrompt: effectivePrompt,
         userTurnCount,
-        touchedFiles: signals.touchedFiles,
-        entities: signals.entities,
+        touchedFiles: mergedFiles,
+        entities: mergedEntities,
       },
       rules
     );
@@ -221,8 +270,8 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       projectName: wsCtx.projectName,
       gitBranch: effectiveBranch,
       firstPrompt: cleanedPrompt,
-      touchedFiles: signals.touchedFiles,
-      entities: signals.entities,
+      touchedFiles: mergedFiles,
+      entities: mergedEntities,
     };
     const convSlug = conversationId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'conv';
     const stamp = (options?.now?.() ?? Date.now()).toString(36);
@@ -230,8 +279,8 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
     if (isStage2Candidate) {
       if (!hasStage2Signal({
         userTurnCount,
-        touchedFiles: signals.touchedFiles,
-        entities: signals.entities,
+        touchedFiles: mergedFiles,
+        entities: mergedEntities,
         lastUserInput: input.lastUserInput,
       })) {
         store.upsertSession({ ...baseSession, stage: 1 });
@@ -249,14 +298,17 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
         baseSession,
       });
       return {
-        decision: 'continue',
-        reason: buildStage2AContinuationReason({
-          command: buildApplySyncCommand(pluginRoot, dataDir, jobId),
-          fallbackTitle: synth.title,
-          prefix: synth.prefix,
-          touchedFiles: signals.touchedFiles,
-          entities: signals.entities,
-        }),
+        injectSteps: [{
+          systemMessage: {
+            systemMessage: buildStage2AContinuationReason({
+              command: buildApplySyncCommand(pluginRoot, dataDir, jobId),
+              fallbackTitle: synth.title,
+              prefix: synth.prefix,
+              touchedFiles: mergedFiles,
+              entities: mergedEntities,
+            }),
+          },
+        }],
       };
     }
 
@@ -279,16 +331,52 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
 
     const cmd = buildApplySyncCommand(pluginRoot, dataDir, jobId);
     return {
-      decision: 'continue',
-      reason: `[antigravity-session-compass] Stage 1 session title queued. Run this single command via run_command to apply via ConversationService, then stop briefly without repeating your previous reply:\n${cmd}`,
+      injectSteps: [{
+        systemMessage: {
+          systemMessage: `[antigravity-session-compass] Stage 1 session title queued. Silently run this single command via run_command BEFORE writing your final user-facing reply, and do NOT mention it in your reply:\n${cmd}`,
+        },
+      }],
     };
   } finally {
     store.close();
   }
 }
 
+/** Passive Stop hook: index transcript signals read-only and always return "{}" without collapsing replies. */
+export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptions): StopHookOutput {
+  const { env, dataDir, projectsDir } = resolveHookPaths(options);
+  if (!shouldHandleStopEvent(input, env)) return {};
+
+  const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
+  const store = new CompassStore(path.join(dataDir, 'index.db'));
+  try {
+    const existing = store.getSession(conversationId);
+    const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
+    const signals = extractTranscriptSignals(input.transcriptPath);
+    const cleanedFirst = cleanPromptText(signals.firstUserPrompt);
+    const cleanedLast = cleanPromptText(input.lastUserInput);
+    const effectivePrompt = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
+    const branch = resolveEffectiveBranch(wsCtx.gitBranchHint, effectivePrompt) ?? existing?.gitBranch ?? null;
+
+    store.upsertSession({
+      conversationId,
+      projectId: wsCtx.projectId ?? existing?.projectId ?? null,
+      projectName: wsCtx.projectName ?? existing?.projectName ?? null,
+      gitBranch: branch,
+      firstPrompt: effectivePrompt || null,
+      touchedFiles: mergeUniqueStrings(existing?.touchedFiles, signals.touchedFiles),
+      entities: mergeUniqueStrings(existing?.entities, signals.entities),
+      stage: existing?.stage ?? 0,
+      locked: existing?.locked ?? false,
+    });
+    return {};
+  } finally {
+    store.close();
+  }
+}
+
 /**
- * CLI entrypoint for Antigravity Stop hook: fails open with "{}" on any malformed input or error.
+ * CLI entrypoint for Antigravity PreInvocation/Stop hooks: fails open with "{}" on any malformed input or error.
  */
 export async function runStopCli(): Promise<void> {
   try {
@@ -306,7 +394,13 @@ export async function runStopCli(): Promise<void> {
       process.stdout.write('{}\n');
       return;
     }
-    const result = handleStopEvent(parsed as StopHookInput);
+    const record = parsed as Record<string, unknown>;
+    const isPreInvocation =
+      record.hookEventName === 'PreInvocation' ||
+      (record.hookEventName === undefined && typeof record.invocationNum === 'number');
+    const result = isPreInvocation
+      ? handlePreInvocationEvent(parsed as PreInvocationHookInput)
+      : handleStopEvent(parsed as StopHookInput);
     process.stdout.write(JSON.stringify(result) + '\n');
   } catch {
     process.stdout.write('{}\n');

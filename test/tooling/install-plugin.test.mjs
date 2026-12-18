@@ -94,6 +94,7 @@ test('M5-1: standalone install builds zero-node_modules bundle and passes agy pl
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'node_modules')), false);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'src')), false);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'AGENTS.md')), false);
+    assert.deepEqual(fs.readdirSync(path.dirname(tmpPluginDir)), ['session-compass']);
 
     const { stdout: valOut } = await execFileAsync(
       AGY_BIN,
@@ -164,11 +165,10 @@ test('M5-3: zero-node_modules Stop hook + apply-sync.mjs E2E writes UTF-8 Chines
   try {
     await execFileAsync(process.execPath, [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build'], { cwd: REPO_ROOT });
     const hookPayload = {
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
       conversationId: 'conv-m5-e2e',
       rootConversationId: 'conv-m5-e2e',
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
       cwd: tmpRoot,
       lastUserInput: '修复支付网关超时重试与幂等锁问题',
     };
@@ -180,10 +180,27 @@ test('M5-3: zero-node_modules Stop hook + apply-sync.mjs E2E writes UTF-8 Chines
     );
     assert.equal(hookRes.code, 0, hookRes.stderr);
     const parsedHook = JSON.parse(hookRes.stdout);
-    assert.equal(parsedHook.decision, 'continue');
+    const injectMsg = parsedHook.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(injectMsg.includes('apply-sync.mjs'));
 
-    const cmdMatch = parsedHook.reason.match(/node "([^"]+)" --job ([A-Za-z0-9_-]+) --data-dir "([^"]+)"/);
-    assert.ok(cmdMatch, `Expected apply-sync command in reason: ${parsedHook.reason}`);
+    const cmdMatch = injectMsg.match(/node "([^"]+)" --job ([A-Za-z0-9_-]+) --data-dir "([^"]+)"/);
+    assert.ok(cmdMatch, `Expected apply-sync command in injectSteps: ${injectMsg}`);
+
+    const stopRes = await runHookWithStdin(
+      path.join(tmpPluginDir, 'dist', 'hooks', 'stop-handler.js'),
+      JSON.stringify({
+        hookEventName: 'Stop',
+        conversationId: 'conv-m5-e2e',
+        rootConversationId: 'conv-m5-e2e',
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      { ...process.env, PLUGIN_ROOT: tmpPluginDir, PLUGIN_DATA: tmpData },
+      tmpPluginDir
+    );
+    assert.equal(stopRes.code, 0, stopRes.stderr);
+    assert.deepEqual(JSON.parse(stopRes.stdout), {});
     const [, scriptPosix, jobId, dataDirPosix] = cmdMatch;
     assert.ok(scriptPosix.endsWith('/scripts/apply-sync.mjs'));
 

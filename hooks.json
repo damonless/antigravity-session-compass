@@ -1,5 +1,12 @@
 {
-  "session-compass-stop": {
+  "session-compass-hooks": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node --no-warnings dist/hooks/stop-handler.js",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",

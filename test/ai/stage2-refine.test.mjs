@@ -106,7 +106,7 @@ if (mode === 'structured') {
 
     assert.equal(res1.source, 'ai');
     assert.equal(res1.model, DEFAULT_STAGE2_MODEL);
-    assert.equal(res1.title, '【PayAPI · feat/oauth】修复 OAuth 登录回调超时 PROJ-101');
+    assert.equal(res1.title, '【PayAPI】修复 OAuth 登录回调超时 PROJ-101');
     assert.deepEqual(res1.tags, ['OAuth', 'PROJ-101', '超时修复', 'auth', 'extra-ignored']);
     assert.equal(res1.outcomeSummary, '修复登录回调幂等校验并补充超时单测。');
 
@@ -193,7 +193,7 @@ if (mode === 'malformed') {
       });
       assert.equal(res.source, 'fallback', `expected fallback for mode=${mode}`);
       assert.ok(res.fallbackReason && res.fallbackReason.length > 0);
-      assert.ok(res.title.startsWith('【Compass · feat/index-fix】'));
+      assert.ok(res.title.startsWith('【Compass】'));
       assert.ok(res.tags.includes('AC-02'));
       assert.ok(res.outcomeSummary.length > 0);
     }

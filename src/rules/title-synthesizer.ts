@@ -29,7 +29,16 @@ export function cleanPromptText(raw: string | null | undefined): string {
   }
   text = text
     .replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*$/i, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*$/i, '');
+
+  const goalMatch = text.match(/(?:^|\n)\s*[-*•]?\s*核心目标\s*[:：]\s*(.+)/);
+  if (goalMatch?.[1]) {
+    text = goalMatch[1];
+  } else if (/(?:^|\s)\/?project-handoff\s+恢复[。.!！]?\s*(?:[-*•]?\s*)?项目工作区\s*[:：]/i.test(text)) {
+    text = text.replace(/^[\s\S]*?恢复[。.!！]?\s*/i, '');
+  }
+
+  text = text
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/@\[[^\]]+\]/g, ' ')
     .replace(/file:\/\/\/[^\s]+/gi, ' ')
@@ -58,8 +67,9 @@ export function isLowValuePrompt(cleanedPrompt: string, userTurnCount = 1): bool
 }
 
 export function detectActionVerb(cleanedPrompt: string): string {
+  const head = cleanedPrompt.slice(0, 24);
   for (const [pattern, verb] of ACTION_RULES) {
-    if (pattern.test(cleanedPrompt)) return verb;
+    if (pattern.test(head)) return verb;
   }
   return '';
 }
@@ -69,15 +79,38 @@ function truncateText(text: string, maxChars: number): string {
   return text.slice(0, maxChars - 1).trimEnd() + '…';
 }
 
+export function abbreviateProjectName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return 'General';
+  if (trimmed.length <= 12) return trimmed;
+  const segments = trimmed.split(/[-_\s./]+/).filter(Boolean);
+  if (segments.length >= 2) {
+    return segments.map((s) => s[0]!.toUpperCase()).join('').slice(0, 6);
+  }
+  const camelParts = trimmed.match(/[A-Z][a-z0-9]*/g);
+  if (camelParts && camelParts.length >= 2) {
+    return camelParts.map((s) => s[0]!.toUpperCase()).join('').slice(0, 6);
+  }
+  return truncateText(trimmed, 10);
+}
+
+function findProjectAlias(rawProject: string, aliases: Record<string, string>): string | null {
+  if (!rawProject) return null;
+  if (aliases[rawProject]) return aliases[rawProject];
+  const lower = rawProject.toLowerCase();
+  for (const [k, v] of Object.entries(aliases)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return null;
+}
+
 function resolveProjectLabel(
   input: SynthesizeInput,
   rules: RenameRulesConfig,
   cleanedPrompt: string
 ): { label: string; matchedRuleId: string | null; customBranchRegexes: RegExp[] } {
   const rawProject = (input.projectName ?? '').trim();
-  const aliased = rawProject && rules.projectAliases[rawProject]
-    ? rules.projectAliases[rawProject]
-    : rawProject;
+  const aliased = findProjectAlias(rawProject, rules.projectAliases);
 
   const compiled = compileMultiRepoRules(rules.multiRepoRules);
   const haystack = `${rawProject} ${cleanedPrompt}`.toLowerCase();
@@ -93,27 +126,40 @@ function resolveProjectLabel(
   }
 
   return {
-    label: aliased || 'General',
+    label: aliased || abbreviateProjectName(rawProject || 'General'),
     matchedRuleId: null,
     customBranchRegexes: [],
   };
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function deriveTopic(
   cleanedPrompt: string,
   action: string,
   entities: string[],
-  currentTitle?: string | null
+  maxTopicChars: number,
+  currentTitle?: string | null,
+  rawProjectName?: string | null
 ): string {
   const existingBody = currentTitle?.trim().match(BRACKET_TITLE_RE)?.[2]?.trim();
-  const base = cleanedPrompt || existingBody || '会话整理';
-  let topic = base;
+  let topic = cleanedPrompt || existingBody || '会话整理';
+  const rawProj = (rawProjectName ?? '').trim();
+  if (rawProj && rawProj.length > 4) {
+    topic = topic.replace(new RegExp(escapeRegExp(rawProj), 'gi'), ' ').replace(/\s+/g, ' ').trim();
+  }
   if (action && topic.startsWith(action)) {
     topic = topic.slice(action.length).replace(/^[\s:：,，]+/, '');
   }
-  topic = truncateText(topic || base, 34);
+  const base = topic || cleanedPrompt || existingBody || '会话整理';
   const firstTicket = entities.find((e) => /^[A-Z]{2,10}-\d+$/.test(e));
-  if (firstTicket && !topic.includes(firstTicket) && topic.length + firstTicket.length + 1 <= 34) {
+  const bodyBudget = firstTicket && !base.includes(firstTicket)
+    ? Math.max(6, maxTopicChars - firstTicket.length - 1)
+    : maxTopicChars;
+  topic = truncateText(base, bodyBudget);
+  if (firstTicket && !topic.includes(firstTicket) && topic.length + firstTicket.length + 1 <= 22) {
     topic = `${topic} ${firstTicket}`;
   }
   return topic;
@@ -140,21 +186,31 @@ export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig
   }
 
   const { label, matchedRuleId, customBranchRegexes } = resolveProjectLabel(input, rules, cleanedPrompt);
-  const branch = rules.includeGitBranch
-    ? resolveEffectiveBranch(input.gitBranchHint, cleanedPrompt, customBranchRegexes)
-    : null;
+  const branch = resolveEffectiveBranch(input.gitBranchHint, cleanedPrompt, customBranchRegexes);
 
-  const rawPrefix = branch ? `${label} · ${branch}` : label;
-  const prefix = truncateText(rawPrefix, 34);
+  const rawPrefix = rules.includeGitBranch && branch ? `${label} · ${branch}` : label;
+  const prefix = truncateText(rawPrefix, rules.includeGitBranch ? 24 : 12);
   const action = lowValue ? '' : detectActionVerb(cleanedPrompt);
-  const topic = lowValue && current ? truncateText(current, 34) : deriveTopic(cleanedPrompt, action, input.entities ?? [], current);
+  const baseBudget = Math.max(10, Math.min(16, 24 - (prefix.length + 2)));
+  const rawBase = cleanedPrompt || '会话整理';
+  const willPrependAction = Boolean(
+    action && !/^(?:完成|继续|恢复)/.test(rawBase) && !rawBase.startsWith(action)
+  );
+  const topicBudget = willPrependAction ? Math.max(8, baseBudget - action.length - 1) : baseBudget;
+  const topic = lowValue && current
+    ? truncateText(current, 16)
+    : deriveTopic(cleanedPrompt, action, input.entities ?? [], topicBudget, current, input.projectName);
 
-  const bodyWithAction = action && !topic.startsWith(action) ? `${action} ${topic}` : topic;
+  const bodyWithAction = action && !topic.startsWith(action) && !/^(?:完成|继续|恢复)/.test(topic)
+    ? `${action} ${topic}`
+    : topic;
   const primary = `【${prefix}】${bodyWithAction}`;
-  const withoutBranch = `【${truncateText(label, 34)}】${bodyWithAction}`;
-  const conciseTopic = `【${prefix}】${truncateText(topic, 20)}`;
+  const withoutAction = `【${prefix}】${truncateText(topic, baseBudget)}`;
+  const withBranch = branch && !rules.includeGitBranch
+    ? `【${truncateText(`${label} · ${branch}`, 24)}】${truncateText(topic, 14)}`
+    : `【${truncateText(label, 12)}】${bodyWithAction}`;
 
-  const candidates = Array.from(new Set([primary, withoutBranch, conciseTopic])).slice(0, 3);
+  const candidates = Array.from(new Set([primary, withoutAction, withBranch])).slice(0, 3);
 
   return {
     title: primary,

@@ -112,7 +112,7 @@ export function buildStage2Fallback(
     collapseWhitespace(synth.topic) || '已完成会话初步整理';
 
   return {
-    title: truncateText(collapseWhitespace(synth.title), 72),
+    title: truncateText(collapseWhitespace(synth.title), 48),
     tags,
     outcomeSummary: truncateText(collapseWhitespace(rawSummary), 140),
   };
@@ -137,7 +137,7 @@ export function buildStage2Prompt(input: Stage2RefineInput, fallback: Stage2Refi
     `LastUserInput: ${lastUserInput || 'none'}`,
     `TouchedFiles: ${files.length > 0 ? files.join(', ') : 'none'}`,
     `Entities: ${entities.length > 0 ? entities.join(', ') : 'none'}`,
-    'Constraints: title <= 72 chars preserving RequiredTitlePrefix; tags <= 5 items (each <= 24 chars); outcomeSummary 1 sentence <= 140 chars.',
+    'Constraints: title <= 28 chars preserving RequiredTitlePrefix; tags <= 5 items (each <= 24 chars); outcomeSummary 1 sentence <= 140 chars.',
   ].join('\n');
 }
 
@@ -185,7 +185,7 @@ export function parseAndValidateStage2Output(
   if (prefix && !title.includes('【')) {
     title = `${prefix.startsWith('【') ? prefix : `【${prefix}】`}${title}`;
   }
-  title = truncateText(title, 72);
+  title = truncateText(title, 48);
 
   if (!Array.isArray(payload.tags) || payload.tags.some((item) => typeof item !== 'string')) {
     return { ok: false, error: 'invalid_tags' };
@@ -197,7 +197,7 @@ export function parseAndValidateStage2Output(
   return { ok: true, data: { title, tags: normalizeTags(payload.tags as string[]), outcomeSummary } };
 }
 
-/** Build the Stage 2A hot-context continuation instruction for Stop hooks. */
+/** Build the Stage 2A hot-context instruction for PreInvocation hooks. */
 export function buildStage2AContinuationReason(params: {
   command: string;
   fallbackTitle: string;
@@ -208,8 +208,8 @@ export function buildStage2AContinuationReason(params: {
   const bracketPrefix = params.prefix.startsWith('【') ? params.prefix : `【${params.prefix}】`;
   return [
     `[antigravity-session-compass] Stage 2A semantic refinement queued (once per session; signals: ${params.touchedFiles.length} files, ${params.entities.length} entities).`,
-    `Keep required prefix ${bracketPrefix} (fallback: "${params.fallbackTitle}").`,
-    'Run this single command via run_command once, then stop briefly without repeating your previous answer:',
+    `Keep required prefix ${bracketPrefix} and keep refined title <= 28 chars (fallback: "${params.fallbackTitle}").`,
+    'Silently run this single command via run_command BEFORE writing your final user-facing reply, and do NOT mention it in your reply:',
     `${params.command} --stage 2 --title "<refined title>" --tags "<tag1,tag2>" --outcome "<1-sentence outcome>"`,
   ].join('\n');
 }

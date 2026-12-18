@@ -41,10 +41,11 @@ export const CHINESE_ACTION_VERBS = new Set([
 ]);
 
 const PURE_CJK_RE = /^[\u4e00-\u9fff]+$/;
+const FILE_EXTENSION_RE = /\.(?:md|ts|tsx|js|mjs|cjs|json|py|c|h|cpp|hpp|css|html|yml|yaml|sql|sh|ps1|txt|log|png|jpg|jpeg|svg|webp)$/i;
 const EXPLICIT_SEPARATOR_RE = /(?:分支|branch)[\s:：=/\-_"'`]+/i;
 const DEFAULT_BRANCH_PATTERNS = [
   /(?:分支|branch)[\s:：=/\-_"'`]+([A-Za-z0-9_.\-\/]{2,48})/i,
-  /\b((?:feat|fix|bugfix|hotfix|chore|refactor|release|docs)\/[A-Za-z0-9_.-]{2,48})\b/i,
+  /\b((?:feat|fix|bugfix|hotfix|chore|refactor|release)\/[A-Za-z0-9_.-]{2,48})(?!\/)\b/i,
 ];
 
 export function isGluedChineseBranchKeyword(fullMatch: string, captured: string): boolean {
@@ -68,6 +69,7 @@ export function normalizeBranchName(raw: string | null | undefined): string | nu
   const cleaned = raw.trim().replace(/^refs\/heads\//i, '').replace(/^['"`]|['"`]$/g, '');
   if (!cleaned || IGNORED_BRANCHES.has(cleaned.toLowerCase())) return null;
   if (CHINESE_ACTION_VERBS.has(cleaned)) return null;
+  if (FILE_EXTENSION_RE.test(cleaned)) return null;
   return cleaned;
 }
 

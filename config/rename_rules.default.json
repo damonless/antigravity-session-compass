@@ -2,7 +2,7 @@
   "version": 2,
   "defaultFormat": "【{project}】{topic}",
   "preserveExistingTag": true,
-  "includeGitBranch": true,
+  "includeGitBranch": false,
   "multiRepoRules": [],
   "projectAliases": {}
 }

@@ -25,6 +25,8 @@ test('AC-05: rejects glued Chinese prose after 分支/branch without separator',
   assert.equal(isGluedChineseBranchKeyword('分支修改', '修改'), true);
   assert.equal(extractBranchFromText('请在当前分支排查一下超时问题'), null);
   assert.equal(extractBranchFromText('分支: feat/oauth-pkce 修复登录'), 'feat/oauth-pkce');
+  assert.equal(extractBranchFromText('docs/releases/RELEASE-v1.0.0.md'), null);
+  assert.equal(extractBranchFromText('fix/auth/handler.ts'), null);
   assert.equal(resolveEffectiveBranch('main', '在 branch: hotfix/retry-loop 定位'), 'hotfix/retry-loop');
   assert.equal(resolveEffectiveBranch('feat/payment-v2', '排查问题'), 'feat/payment-v2');
 });
@@ -79,8 +81,25 @@ test('AC-07: imports v2 legacy rename_rules.json and rejects invalid regexes', (
   }
 });
 
-test('synthesizeTitle builds high-entropy space-delimited title and preserves custom lock', () => {
-  const res = synthesizeTitle(
+test('synthesizeTitle builds compact 【ASC】xxxx titles, extracts handoff goals, and preserves custom lock', () => {
+  assert.equal(DEFAULT_RULES.includeGitBranch, false);
+
+  const compactRes = synthesizeTitle(
+    {
+      projectName: 'antigravity-session-compass',
+      gitBranchHint: 'feat/ui-polish',
+      firstPrompt: '/project-handoff 恢复。\n- 项目工作区：C:\\code\\antigravity-session-compass\n- 核心目标：完成本地桌面端 L3 真机交互验收\n- 验收标准：通过 build、check-line-limits 与 40/40 测试',
+      userTurnCount: 1,
+    },
+    DEFAULT_RULES
+  );
+  assert.equal(compactRes.prefix, 'ASC');
+  assert.equal(compactRes.branch, 'feat/ui-polish');
+  assert.ok(compactRes.title.startsWith('【ASC】'));
+  assert.ok(compactRes.title.length <= 26, `Expected compact title <= 26 chars, got ${compactRes.title}`);
+  assert.ok(compactRes.candidates.some((c) => c.includes('ASC · feat/ui-polish')));
+
+  const resWithBranch = synthesizeTitle(
     {
       projectName: 'payments-api',
       gitBranchHint: 'feat/refund-v2',
@@ -88,11 +107,22 @@ test('synthesizeTitle builds high-entropy space-delimited title and preserves cu
       entities: ['PROJ-142'],
       userTurnCount: 1,
     },
-    DEFAULT_RULES
+    { ...DEFAULT_RULES, includeGitBranch: true }
   );
-  assert.equal(res.title, '【payments-api · feat/refund-v2】修复 退款回调幂等超时 PROJ-142');
-  assert.ok(res.candidates.length >= 2);
-  assert.equal(res.preservedExisting, false);
+  assert.ok(resWithBranch.title.startsWith('【payments-api · feat/ref…】修复'));
+  assert.ok(resWithBranch.title.includes('PROJ-142'));
+  assert.ok(resWithBranch.candidates.length >= 2);
+  assert.equal(resWithBranch.preservedExisting, false);
+
+  const aliasedRes = synthesizeTitle(
+    {
+      projectName: 'antigravity-session-compass',
+      firstPrompt: '优化 MCP 面板主题同步',
+      userTurnCount: 1,
+    },
+    { ...DEFAULT_RULES, projectAliases: { 'antigravity-session-compass': 'Compass' } }
+  );
+  assert.ok(aliasedRes.title.startsWith('【Compass】'));
 
   assert.equal(isMeaningfulCustomBracketedTitle('【PayAPI】人工锁定标题'), true);
   assert.equal(isMeaningfulCustomBracketedTitle('【新会话】hi'), false);

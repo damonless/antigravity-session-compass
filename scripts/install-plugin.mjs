@@ -99,20 +99,62 @@ async function renameWithRetry(src, dst) {
   }
 }
 
-async function atomicSwap(stagingDir, targetDir) {
-  const backupDir = `${targetDir}.bak-${process.pid}`;
-  const hadTarget = fs.existsSync(targetDir);
-  fs.rmSync(backupDir, { recursive: true, force: true });
-  if (hadTarget) await renameWithRetry(targetDir, backupDir);
-  try {
-    await renameWithRetry(stagingDir, targetDir);
-  } catch (err) {
-    if (hadTarget && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
-      await renameWithRetry(backupDir, targetDir);
+function syncDirectoryInPlace(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
+  const srcNames = new Set(srcEntries.map((entry) => entry.name));
+
+  for (const dstEntry of fs.readdirSync(dstDir, { withFileTypes: true })) {
+    if (!srcNames.has(dstEntry.name)) {
+      fs.rmSync(path.join(dstDir, dstEntry.name), { recursive: true, force: true });
     }
-    throw err;
   }
-  if (hadTarget && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+
+  for (const entry of srcEntries) {
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      syncDirectoryInPlace(src, dst);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(src, dst);
+    }
+  }
+}
+
+async function atomicSwap(stagingDir, targetDir) {
+  const backupRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'session-compass-bak-'));
+  const backupDir = path.join(backupRoot, 'session-compass');
+  const hadTarget = fs.existsSync(targetDir);
+  const lockCodes = new Set(['EPERM', 'EBUSY', 'EACCES', 'EXDEV']);
+  try {
+    if (hadTarget) {
+      try {
+        await renameWithRetry(targetDir, backupDir);
+      } catch (err) {
+        const code = err && typeof err === 'object' ? String(err.code ?? '') : '';
+        if (lockCodes.has(code)) {
+          syncDirectoryInPlace(stagingDir, targetDir);
+          return;
+        }
+        throw err;
+      }
+    }
+    try {
+      await renameWithRetry(stagingDir, targetDir);
+    } catch (err) {
+      const code = err && typeof err === 'object' ? String(err.code ?? '') : '';
+      if (code === 'EXDEV') {
+        syncDirectoryInPlace(stagingDir, targetDir);
+        return;
+      }
+      if (hadTarget && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+        await renameWithRetry(backupDir, targetDir);
+      }
+      throw err;
+    }
+  } finally {
+    fs.rmSync(backupRoot, { recursive: true, force: true });
+  }
 }
 
 function runAgyValidate(targetDir) {
@@ -174,8 +216,8 @@ function uninstallPlugin(targetDir) {
 async function installPlugin(opts) {
   if (!opts.skipBuild) runBuild();
   fs.mkdirSync(path.dirname(opts.targetDir), { recursive: true });
-  const stagingDir = `${opts.targetDir}.staging-${process.pid}`;
-  fs.rmSync(stagingDir, { recursive: true, force: true });
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'session-compass-stage-'));
+  const stagingDir = path.join(stagingRoot, 'session-compass');
 
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
@@ -199,10 +241,11 @@ async function installPlugin(opts) {
     });
     const manifest = assertValidTargetContents(stagingDir);
     await atomicSwap(stagingDir, opts.targetDir);
+    assertValidTargetContents(opts.targetDir);
     if (opts.validate) runAgyValidate(opts.targetDir);
     return buildSummary('install', opts.targetDir, manifest, opts.validate);
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
 }
 

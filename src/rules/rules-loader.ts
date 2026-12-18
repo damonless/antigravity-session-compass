@@ -7,7 +7,7 @@ export const DEFAULT_RULES: RenameRulesConfig = {
   defaultFormat: '【{project}】{topic}',
   preserveExistingTag: true,
   keepExistingBracketedPrefix: false,
-  includeGitBranch: true,
+  includeGitBranch: false,
   projectAliases: {},
   multiRepoRules: [],
 };
