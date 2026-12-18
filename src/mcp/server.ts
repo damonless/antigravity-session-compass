@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { resolveDefaultDataDir } from '../extract/cold-bootstrap.js';
 import { CompassService, type CompassServiceOptions } from './compass-service.js';
 import { registerCompassTools } from './tools-registry.js';
 
@@ -11,6 +12,7 @@ export interface CompassServerCliOptions {
   pluginRoot?: string;
   dataDir?: string;
   projectsDir?: string;
+  brainDir?: string;
   legacyRulesPath?: string;
 }
 
@@ -32,6 +34,7 @@ export function parseCompassServerArgs(
   let pluginRoot = env.PLUGIN_ROOT?.trim() || defaultPluginRoot;
   let dataDir = env.PLUGIN_DATA?.trim() || '';
   let projectsDir = '';
+  let brainDir = env.COMPASS_BRAIN_DIR?.trim() || '';
   let legacyRulesPath = '';
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -47,6 +50,9 @@ export function parseCompassServerArgs(
     } else if (flag === '--projects-dir') {
       projectsDir = next;
       i += 1;
+    } else if (flag === '--brain-dir') {
+      brainDir = next;
+      i += 1;
     } else if (flag === '--legacy-rules') {
       legacyRulesPath = next;
       i += 1;
@@ -54,10 +60,13 @@ export function parseCompassServerArgs(
   }
 
   const resolvedPluginRoot = path.resolve(pluginRoot);
-  const resolvedDataDir = path.resolve(dataDir || path.join(resolvedPluginRoot, '.compass-data'));
+  const resolvedDataDir = path.resolve(dataDir || resolveDefaultDataDir());
   const resolvedProjectsDir = projectsDir
     ? path.resolve(projectsDir)
     : path.join(os.homedir(), '.gemini', 'config', 'projects');
+  const resolvedBrainDir = brainDir
+    ? path.resolve(brainDir)
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
   const resolvedLegacyRules = legacyRulesPath
     ? path.resolve(legacyRulesPath)
     : path.join(os.homedir(), '.gemini', 'companion-vault', 'rename_rules.json');
@@ -66,6 +75,7 @@ export function parseCompassServerArgs(
     pluginRoot: resolvedPluginRoot,
     dataDir: resolvedDataDir,
     projectsDir: resolvedProjectsDir,
+    brainDir: resolvedBrainDir,
     legacyRulesPath: resolvedLegacyRules,
   };
 }
@@ -76,6 +86,7 @@ export function createCompassMcpServer(options: CompassServerCliOptions = {}): M
     pluginRoot: options.pluginRoot ? path.resolve(options.pluginRoot) : defaultOpts.pluginRoot,
     dataDir: options.dataDir ? path.resolve(options.dataDir) : defaultOpts.dataDir,
     projectsDir: options.projectsDir ? path.resolve(options.projectsDir) : defaultOpts.projectsDir,
+    brainDir: options.brainDir ? path.resolve(options.brainDir) : defaultOpts.brainDir,
     legacyRulesPath: options.legacyRulesPath ? path.resolve(options.legacyRulesPath) : defaultOpts.legacyRulesPath,
   };
 

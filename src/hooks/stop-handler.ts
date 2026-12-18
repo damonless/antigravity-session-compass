@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildStage2AContinuationReason, hasStage2Signal } from '../ai/stage2-prompt.js';
+import { resolveDefaultDataDir } from '../extract/cold-bootstrap.js';
 import { decodeFileUriToPath, loadProjectRegistry, type ProjectInfo } from '../extract/project-registry.js';
 import { extractTranscriptSignals, readGitHeadBranch } from '../extract/transcript-extractor.js';
 import { CompassStore } from '../index/store.js';
@@ -95,9 +96,8 @@ export function shouldHandlePreInvocationEvent(
   if (env.COMPASS_INTERNAL_REFINE === '1') return false;
   if (input.invocationNum !== 0) return false;
   const conversationId = input.conversationId?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || '';
-  if (!conversationId) return false;
   const rootConversationId = input.rootConversationId?.trim() || '';
-  if (rootConversationId && rootConversationId !== conversationId) return false;
+  if (!conversationId || !rootConversationId || conversationId !== rootConversationId) return false;
   return Boolean(input.lastUserInput?.trim() || input.transcriptPath?.trim());
 }
 
@@ -143,39 +143,76 @@ export function resolveWorkspaceContext(
   };
 }
 
+function resolveCommandPaths(pluginRoot: string, dataDir: string): { scriptPosix: string; dataDirPosix: string } {
+  const scriptPosix = path.resolve(pluginRoot, 'scripts', 'apply-sync.mjs').replace(/\\/g, '/');
+  const dataDirPosix = path.resolve(dataDir).replace(/\\/g, '/');
+  if (scriptPosix.includes('"') || dataDirPosix.includes('"')) {
+    throw new Error('Resolved paths for apply-sync command must not contain double quotes.');
+  }
+  return { scriptPosix, dataDirPosix };
+}
+
 /**
  * Build a validated single-line Node command invoking scripts/apply-sync.mjs.
  */
 export function buildApplySyncCommand(
   pluginRoot: string,
   dataDir: string,
-  jobId: string
+  jobId: string,
+  options?: { drain?: boolean; refreshOnce?: boolean }
 ): string {
   if (!SAFE_JOB_ID_RE.test(jobId)) {
     throw new Error(`Invalid jobId "${jobId}" for apply-sync command.`);
   }
-  const scriptPosix = path.resolve(pluginRoot, 'scripts', 'apply-sync.mjs').replace(/\\/g, '/');
-  const dataDirPosix = path.resolve(dataDir).replace(/\\/g, '/');
-  if (scriptPosix.includes('"') || dataDirPosix.includes('"')) {
-    throw new Error('Resolved paths for apply-sync command must not contain double quotes.');
-  }
-  return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"`;
+  const { scriptPosix, dataDirPosix } = resolveCommandPaths(pluginRoot, dataDir);
+  const extraFlags = [
+    options?.drain ? '--drain' : '',
+    options?.refreshOnce ? '--refresh-once' : '',
+  ].filter(Boolean);
+  const suffix = extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : '';
+  return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"${suffix}`;
+}
+
+function buildMaintenanceCommand(
+  pluginRoot: string,
+  dataDir: string,
+  options: { drain: boolean; refreshOnce: boolean }
+): string {
+  const { scriptPosix, dataDirPosix } = resolveCommandPaths(pluginRoot, dataDir);
+  const flags = options.drain
+    ? (options.refreshOnce ? '--drain --refresh-once' : '--drain')
+    : '--refresh-only';
+  return `node "${scriptPosix}" --data-dir "${dataDirPosix}" ${flags}`;
+}
+
+function buildSilentCommandOutput(label: string, cmd: string): PreInvocationHookOutput {
+  return {
+    injectSteps: [{
+      systemMessage: {
+        systemMessage: `[antigravity-session-compass] ${label}. Silently run this single command via run_command BEFORE writing your final user-facing reply, and do NOT mention it in your reply:\n${cmd}`,
+      },
+    }],
+  };
 }
 
 function enqueueStageJob(
   store: CompassStore,
-  stage: 1 | 2,
+  targetStage: 1 | 2,
+  existingStage: number,
   params: {
     jobId: string;
     preserveExistingTag: boolean;
     title: string;
+    hasPendingAutoRename: boolean;
     baseSession: {
       conversationId: string;
+      projectId: string | null;
       projectName: string | null;
       gitBranch: string | null;
       firstPrompt: string | null;
       touchedFiles: string[];
       entities: string[];
+      userTurnCount: number;
     };
   }
 ): void {
@@ -187,7 +224,7 @@ function enqueueStageJob(
     items: [{
       conversationId: baseSession.conversationId,
       annotations: { title: params.title },
-      stage,
+      stage: targetStage,
       ...(baseSession.projectName ? { projectName: baseSession.projectName } : {}),
       ...(baseSession.gitBranch ? { gitBranch: baseSession.gitBranch } : {}),
       touchedFiles: baseSession.touchedFiles,
@@ -195,9 +232,12 @@ function enqueueStageJob(
       ...(baseSession.firstPrompt ? { firstPrompt: baseSession.firstPrompt } : {}),
     }],
   };
+  if (params.hasPendingAutoRename) {
+    store.supersedePendingJobsForConversation(baseSession.conversationId, ['auto-rename']);
+  }
   store.enqueueJob(params.jobId, jobPayload);
-  // Defer lastAutoTitle / liveTitle writes to apply-sync.mjs after ConversationService succeeds.
-  store.upsertSession({ ...baseSession, stage });
+  // Defer stage advancement and lastAutoTitle/liveTitle writes until apply-sync.mjs succeeds.
+  store.upsertSession({ ...baseSession, stage: existingStage });
 }
 
 function mergeUniqueStrings(existing: string[] | undefined, incoming: string[]): string[] {
@@ -208,7 +248,7 @@ function resolveHookPaths(options?: StopHandlerOptions) {
   const env = options?.env ?? process.env;
   const defaultPluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   const pluginRoot = options?.pluginRoot ?? (env.PLUGIN_ROOT?.trim() || defaultPluginRoot);
-  const dataDir = options?.dataDir ?? (env.PLUGIN_DATA?.trim() || path.join(pluginRoot, '.compass-data'));
+  const dataDir = options?.dataDir ?? (env.PLUGIN_DATA?.trim() || resolveDefaultDataDir());
   const projectsDir = options?.projectsDir ?? path.join(os.homedir(), '.gemini', 'config', 'projects');
   return { env, pluginRoot, dataDir, projectsDir };
 }
@@ -225,8 +265,31 @@ export function handlePreInvocationEvent(
   const store = new CompassStore(path.join(dataDir, 'index.db'));
   try {
     const existing = store.getSession(conversationId);
-    if (existing?.locked || (existing && existing.stage >= 2)) return {};
-    const isStage2Candidate = existing?.stage === 1;
+    const existingStage = existing?.stage ?? 0;
+    const allPending = store.listPendingJobs();
+    const hasPendingAutoRename = allPending.some(
+      (j) => (j.payload as { kind?: unknown } | null)?.kind === 'auto-rename'
+    );
+    const hasUiJobs = allPending.some(
+      (j) => (j.payload as { kind?: unknown } | null)?.kind !== 'auto-rename'
+    );
+    const refreshAttempted = store.getSyncMeta('initial_refresh_attempted') === '1';
+    const needsBootstrapRefresh = store.getSyncMeta('needs_initial_refresh') === '1' && !refreshAttempted;
+    const needsAnyRefresh =
+      (!store.getSyncMeta('initial_refresh_done') || store.getSyncMeta('needs_initial_refresh') === '1') &&
+      !refreshAttempted;
+
+    const maybeBuildMaintenanceOutput = (): PreInvocationHookOutput => {
+      if (!hasUiJobs && !needsBootstrapRefresh) return {};
+      if (needsBootstrapRefresh) store.setSyncMeta('initial_refresh_attempted', '1');
+      const cmd = buildMaintenanceCommand(pluginRoot, dataDir, { drain: hasUiJobs, refreshOnce: needsBootstrapRefresh });
+      return buildSilentCommandOutput(hasUiJobs ? 'Pending UI sync queued' : 'Initial session cache refresh queued', cmd);
+    };
+
+    if (existing?.locked || existingStage >= 2) {
+      return maybeBuildMaintenanceOutput();
+    }
+    const isStage2Candidate = existingStage === 1;
 
     const { rules } = loadRulesFromFile(path.join(dataDir, 'rename_rules.json'));
     const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
@@ -272,36 +335,38 @@ export function handlePreInvocationEvent(
       firstPrompt: cleanedPrompt,
       touchedFiles: mergedFiles,
       entities: mergedEntities,
+      userTurnCount,
     };
     const convSlug = conversationId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'conv';
     const stamp = (options?.now?.() ?? Date.now()).toString(36);
 
-    if (isStage2Candidate) {
-      if (!hasStage2Signal({
-        userTurnCount,
-        touchedFiles: mergedFiles,
-        entities: mergedEntities,
-        lastUserInput: input.lastUserInput,
-      })) {
-        store.upsertSession({ ...baseSession, stage: 1 });
-        return {};
-      }
-      if (synth.preservedExisting) {
-        store.upsertSession({ ...baseSession, stage: 2, locked: true });
-        return {};
-      }
-      const jobId = `stage2-${convSlug}-${stamp}`;
-      enqueueStageJob(store, 2, {
+    const queueStageCommand = (targetStage: 1 | 2): string => {
+      const jobId = `stage${targetStage}-${convSlug}-${stamp}`;
+      enqueueStageJob(store, targetStage, existingStage, {
         jobId,
         preserveExistingTag: rules.preserveExistingTag,
         title: synth.title,
+        hasPendingAutoRename,
         baseSession,
       });
+      if (needsAnyRefresh) store.setSyncMeta('initial_refresh_attempted', '1');
+      return buildApplySyncCommand(pluginRoot, dataDir, jobId, { drain: hasUiJobs, refreshOnce: needsAnyRefresh });
+    };
+
+    if (isStage2Candidate) {
+      if (!hasStage2Signal({ userTurnCount, touchedFiles: mergedFiles, entities: mergedEntities, lastUserInput: input.lastUserInput })) {
+        store.upsertSession({ ...baseSession, stage: 1 });
+        return maybeBuildMaintenanceOutput();
+      }
+      if (synth.preservedExisting) {
+        store.upsertSession({ ...baseSession, stage: 2, locked: true });
+        return maybeBuildMaintenanceOutput();
+      }
       return {
         injectSteps: [{
           systemMessage: {
             systemMessage: buildStage2AContinuationReason({
-              command: buildApplySyncCommand(pluginRoot, dataDir, jobId),
+              command: queueStageCommand(2),
               fallbackTitle: synth.title,
               prefix: synth.prefix,
               touchedFiles: mergedFiles,
@@ -313,30 +378,15 @@ export function handlePreInvocationEvent(
     }
 
     if (synth.isLowValue) {
-      store.upsertSession({ ...baseSession, stage: 0 });
-      return {};
+      store.upsertSession({ ...baseSession, stage: existingStage });
+      return maybeBuildMaintenanceOutput();
     }
     if (synth.preservedExisting) {
       store.upsertSession({ ...baseSession, stage: 1, locked: true });
-      return {};
+      return maybeBuildMaintenanceOutput();
     }
 
-    const jobId = `stage1-${convSlug}-${stamp}`;
-    enqueueStageJob(store, 1, {
-      jobId,
-      preserveExistingTag: rules.preserveExistingTag,
-      title: synth.title,
-      baseSession,
-    });
-
-    const cmd = buildApplySyncCommand(pluginRoot, dataDir, jobId);
-    return {
-      injectSteps: [{
-        systemMessage: {
-          systemMessage: `[antigravity-session-compass] Stage 1 session title queued. Silently run this single command via run_command BEFORE writing your final user-facing reply, and do NOT mention it in your reply:\n${cmd}`,
-        },
-      }],
-    };
+    return buildSilentCommandOutput('Stage 1 session title queued', queueStageCommand(1));
   } finally {
     store.close();
   }
@@ -357,6 +407,7 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
     const cleanedLast = cleanPromptText(input.lastUserInput);
     const effectivePrompt = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
     const branch = resolveEffectiveBranch(wsCtx.gitBranchHint, effectivePrompt) ?? existing?.gitBranch ?? null;
+    const userTurnCount = Math.max(signals.userTurnCount, existing?.userTurnCount ?? 0);
 
     store.upsertSession({
       conversationId,
@@ -366,6 +417,7 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       firstPrompt: effectivePrompt || null,
       touchedFiles: mergeUniqueStrings(existing?.touchedFiles, signals.touchedFiles),
       entities: mergeUniqueStrings(existing?.entities, signals.entities),
+      userTurnCount,
       stage: existing?.stage ?? 0,
       locked: existing?.locked ?? false,
     });

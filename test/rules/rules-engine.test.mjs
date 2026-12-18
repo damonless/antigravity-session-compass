@@ -14,6 +14,12 @@ import {
   resolveEffectiveBranch,
 } from '../../dist/rules/branch-guard.js';
 import {
+  isValidTicketEntity,
+  normalizeFinalTitle,
+  truncateVisualWidth,
+  visualWidth,
+} from '../../dist/rules/title-normalizer.js';
+import {
   cleanPromptText,
   isLowValuePrompt,
   isMeaningfulCustomBracketedTitle,
@@ -137,4 +143,59 @@ test('synthesizeTitle builds compact 【ASC】xxxx titles, extracts handoff goal
   );
   assert.equal(locked.preservedExisting, true);
   assert.equal(locked.title, '【PayAPI】人工锁定标题');
+});
+
+test('visualWidth, grapheme-safe truncation, normalizeFinalTitle, and isValidTicketEntity', () => {
+  assert.equal(visualWidth('ASC'), 3);
+  assert.equal(visualWidth('【ASC】…'), 8);
+  assert.equal(visualWidth('👨‍👩‍👧‍👦'), 2);
+  assert.equal(visualWidth('🚀a'), 3);
+
+  // Must never tear Emoji ZWJ cluster or surrogate pair in half
+  const familyStr = 'ab👨‍👩‍👧‍👦cd';
+  const cut4 = truncateVisualWidth(familyStr, 4);
+  assert.equal(cut4, 'ab…');
+  assert.equal(/\uFFFD/.test(cut4), false);
+
+  const cut5 = truncateVisualWidth(familyStr, 5);
+  assert.equal(cut5, 'ab👨‍👩‍👧‍👦…');
+  assert.equal(/\uFFFD/.test(cut5), false);
+
+  const rocketStr = '测试🚀发布';
+  const cutRocket = truncateVisualWidth(rocketStr, 6);
+  assert.equal(cutRocket, '测试…');
+
+  assert.equal(
+    normalizeFinalTitle('  "修复   登录   超时"  ', { requiredPrefix: '【ASC】', maxVisualWidth: 48 }),
+    '【ASC】修复 登录 超时'
+  );
+  assert.equal(
+    normalizeFinalTitle("  '【PayAPI】修复 报错' ", { requiredPrefix: 'ASC', maxVisualWidth: 48 }),
+    '【PayAPI】修复 报错'
+  );
+
+  // Ticket entity allowlist vs denylist
+  assert.equal(isValidTicketEntity('PLAT002-123'), true);
+  assert.equal(isValidTicketEntity('PROJ-142'), true);
+  assert.equal(isValidTicketEntity('FE-42'), true);
+  assert.equal(isValidTicketEntity('PH-20261217'), false);
+  assert.equal(isValidTicketEntity('UTF-8'), false);
+  assert.equal(isValidTicketEntity('SHA-256'), false);
+  assert.equal(isValidTicketEntity('HTTP-2'), false);
+  assert.equal(isValidTicketEntity('DEF-001'), false);
+  assert.equal(isValidTicketEntity('PLAN-0001'), false);
+
+  // Synthesizer skips non-ticket tokens when picking entity for topic
+  const nonTicketRes = synthesizeTitle(
+    {
+      projectName: 'payments-api',
+      firstPrompt: '修复编码解析错误',
+      entities: ['UTF-8', 'PH-20261217', 'PROJ-142'],
+      userTurnCount: 1,
+    },
+    DEFAULT_RULES
+  );
+  assert.equal(nonTicketRes.title.includes('UTF-8'), false);
+  assert.equal(nonTicketRes.title.includes('PH-20261217'), false);
+  assert.equal(nonTicketRes.title.includes('PROJ-142'), true);
 });

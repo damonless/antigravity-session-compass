@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isValidTicketEntity } from '../rules/title-normalizer.js';
 
 export interface TranscriptSignals {
   firstUserPrompt: string;
@@ -9,9 +10,12 @@ export interface TranscriptSignals {
   entities: string[];
 }
 
-const TICKET_RE = /\b[A-Z]{2,10}-\d+\b/g;
-const PR_ISSUE_RE = /#\d{2,7}\b/g;
-const FILE_EXT_PATH_RE = /\b(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|cs|c|h|cpp|hpp|json|md|yml|yaml|sql|html|css|sh|ps1)\b/g;
+const TICKET_RE = /\b[A-Z][A-Z0-9]{1,11}-\d{1,7}\b(?![-A-Za-z0-9])/g;
+const PR_ISSUE_CTX_RE = /(?:^|[^A-Za-z0-9_&#])(#\d{1,7})\b(?![A-Fa-f0-9])/g;
+const CSS_COLOR_PREFIX_RE =
+  /(?:color|background|border|fill|stroke|shadow|outline|tint|rgb|rgba|hex)\s*[:=(]\s*[^;\n]*$/i;
+const FILE_EXT_PATH_RE =
+  /\b(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|cs|c|h|cpp|hpp|json|md|yml|yaml|sql|html|css|sh|ps1)\b/g;
 
 export function readGitHeadBranch(repoPath: string | null | undefined): string | null {
   if (!repoPath || !fs.existsSync(repoPath)) return null;
@@ -40,9 +44,73 @@ export function readGitHeadBranch(repoPath: string | null | undefined): string |
   }
 }
 
-function addMatches(text: string, regex: RegExp, target: Set<string>, limit: number): void {
+function readTranscriptWindow(transcriptPath: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  const stat = fs.statSync(transcriptPath);
+  if (stat.size <= maxBytes) {
+    return fs.readFileSync(transcriptPath, 'utf8');
+  }
+
+  const headBytes = Math.floor(maxBytes / 2);
+  const tailBytes = maxBytes - headBytes;
+  const fd = fs.openSync(transcriptPath, 'r');
+  try {
+    const headBuf = Buffer.allocUnsafe(headBytes);
+    const headRead = headBytes > 0 ? fs.readSync(fd, headBuf, 0, headBytes, 0) : 0;
+    let headRaw = headBuf.toString('utf8', 0, headRead);
+    const lastNl = headRaw.lastIndexOf('\n');
+    if (lastNl >= 0) {
+      headRaw = headRaw.slice(0, lastNl);
+    }
+
+    const tailBuf = Buffer.allocUnsafe(tailBytes);
+    const tailStart = Math.max(0, stat.size - tailBytes);
+    const tailRead = tailBytes > 0 ? fs.readSync(fd, tailBuf, 0, tailBytes, tailStart) : 0;
+    let tailRaw = tailBuf.toString('utf8', 0, tailRead);
+    const firstNl = tailRaw.indexOf('\n');
+    tailRaw = firstNl >= 0 ? tailRaw.slice(firstNl + 1) : '';
+
+    return `${headRaw}\n${tailRaw}`;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function addTicketMatches(text: string, target: Set<string>, limit: number): void {
   if (target.size >= limit) return;
-  for (const match of text.matchAll(regex)) {
+  for (const match of text.matchAll(TICKET_RE)) {
+    const val = match[0]?.trim();
+    if (!val || !isValidTicketEntity(val)) continue;
+    target.add(val);
+    if (target.size >= limit) break;
+  }
+}
+
+function isLikelyHexColor(token: string, textBeforeToken: string): boolean {
+  if (/^#([0-9])\1{2}$/.test(token)) return true;
+  if (/^#([0-9])\1{5}$/.test(token) || /^#\d{6}$/.test(token)) return true;
+  if (token.length === 4 || token.length === 7) {
+    return CSS_COLOR_PREFIX_RE.test(textBeforeToken);
+  }
+  return false;
+}
+
+function addPrIssueMatches(text: string, target: Set<string>, limit: number): void {
+  if (target.size >= limit) return;
+  for (const match of text.matchAll(PR_ISSUE_CTX_RE)) {
+    const token = match[1]?.trim();
+    if (!token) continue;
+    const tokenStart = (match.index ?? 0) + match[0].length - match[1]!.length;
+    const before = text.slice(Math.max(0, tokenStart - 28), tokenStart);
+    if (isLikelyHexColor(token, before)) continue;
+    target.add(token);
+    if (target.size >= limit) break;
+  }
+}
+
+function addFileMatches(text: string, target: Set<string>, limit: number): void {
+  if (target.size >= limit) return;
+  for (const match of text.matchAll(FILE_EXT_PATH_RE)) {
     const val = match[0]?.trim();
     if (!val) continue;
     target.add(val);
@@ -65,19 +133,7 @@ export function extractTranscriptSignals(
 
   let raw = '';
   try {
-    const stat = fs.statSync(transcriptPath);
-    if (stat.size <= maxBytes) {
-      raw = fs.readFileSync(transcriptPath, 'utf8');
-    } else {
-      const fd = fs.openSync(transcriptPath, 'r');
-      try {
-        const buf = Buffer.allocUnsafe(maxBytes);
-        const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
-        raw = buf.toString('utf8', 0, bytesRead);
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
+    raw = readTranscriptWindow(transcriptPath, maxBytes);
   } catch {
     return empty;
   }
@@ -116,9 +172,9 @@ export function extractTranscriptSignals(
     }
 
     if (content) {
-      addMatches(content, TICKET_RE, entities, 20);
-      addMatches(content, PR_ISSUE_RE, entities, 20);
-      addMatches(content, FILE_EXT_PATH_RE, files, 20);
+      addTicketMatches(content, entities, 20);
+      addPrIssueMatches(content, entities, 20);
+      addFileMatches(content, files, 20);
     }
   }
 

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { refineSessionsBatch } from '../ai/agy-refiner.js';
 import type { Stage2RefineInput } from '../ai/stage2-prompt.js';
+import { bootstrapStoreIfEmpty } from '../extract/cold-bootstrap.js';
 import { CompassStore, type SessionRecord, type SnapshotEntry } from '../index/store.js';
 import { DEFAULT_RULES, importLegacyRules as importLegacyRulesFile, loadRulesFromFile, parseRulesJson, writeRulesAtomic } from '../rules/rules-loader.js';
 import { cleanPromptText, isLowValuePrompt, synthesizeTitle } from '../rules/title-synthesizer.js';
@@ -10,10 +11,12 @@ import type { RenameRulesConfig, SynthesizeResult } from '../rules/types.js';
 import { buildRollbackJob, type SyncJobItem, type SyncJobPayload } from '../sync/sync-executor.js';
 
 export type SessionFilter = 'all' | 'active' | 'archived' | 'low_value' | 'locked' | 'unnamed';
+export type CompassViewTarget = 'aux_pane' | 'global' | 'search' | 'batch' | 'rules' | 'snapshots';
 
-export interface CompassServiceOptions { pluginRoot: string; dataDir: string; projectsDir?: string; legacyRulesPath?: string; }
+export interface CompassServiceOptions { pluginRoot: string; dataDir: string; projectsDir?: string; brainDir?: string; legacyRulesPath?: string; }
 export interface EnrichedSession extends SessionRecord { snippet: string; candidates: string[]; isLowValue: boolean; }
 export interface ProjectSummary { id: string; name: string; count: number; }
+export interface FailedJobSummary { jobId: string; kind: string; itemCount: number; createdAt: string; updatedAt: string; errorSummary: string; }
 export interface AiPolishResultItem { conversationId: string; title: string; tags: string[]; outcomeSummary: string; source: 'ai' | 'fallback'; fallbackReason?: string; durationMs: number; }
 
 export interface CompassState {
@@ -23,11 +26,14 @@ export interface CompassState {
   rules: RenameRulesConfig;
   rulesWarning: string | null;
   pendingJobs: Array<{ jobId: string; kind: string; itemCount: number; createdAt: string }>;
-  snapshots: Array<{ snapshotId: string; createdAt: string; entryCount: number; entries: SnapshotEntry[] }>;
+  failedJobs: FailedJobSummary[];
+  snapshots: Array<{ snapshotId: string; createdAt: string; entryCount: number; sourceKind: string | null; entries: SnapshotEntry[] }>;
   syncCommands: { drainCommand: string; refreshCommand: string };
   legacyRulesAvailable: boolean;
+  legacyRulesAutoMigrated: boolean;
   legacyRulesPath: string;
   dataDir: string;
+  initialView?: CompassViewTarget;
 }
 
 export interface QueueSyncItemInput {
@@ -43,12 +49,17 @@ export interface SandboxPreviewRow {
 
 function toPosixPath(targetPath: string): string { return path.resolve(targetPath).replace(/\\/g, '/'); }
 
-function buildSyncCommands(pluginRoot: string, dataDir: string): { drainCommand: string; refreshCommand: string } {
+function resolveSyncPaths(pluginRoot: string, dataDir: string): { scriptPosix: string; dataDirPosix: string } {
   const scriptPosix = toPosixPath(path.join(pluginRoot, 'scripts', 'apply-sync.mjs'));
   const dataDirPosix = toPosixPath(dataDir);
   if (scriptPosix.includes('"') || dataDirPosix.includes('"')) {
     throw new Error('Resolved paths for apply-sync commands must not contain double quotes.');
   }
+  return { scriptPosix, dataDirPosix };
+}
+
+function buildSyncCommands(pluginRoot: string, dataDir: string): { drainCommand: string; refreshCommand: string } {
+  const { scriptPosix, dataDirPosix } = resolveSyncPaths(pluginRoot, dataDir);
   return {
     drainCommand: `node "${scriptPosix}" --drain --data-dir "${dataDirPosix}"`,
     refreshCommand: `node "${scriptPosix}" --refresh-only --data-dir "${dataDirPosix}"`,
@@ -58,41 +69,29 @@ function buildSyncCommands(pluginRoot: string, dataDir: string): { drainCommand:
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 function buildJobSyncCommand(pluginRoot: string, dataDir: string, jobId: string): string {
-  if (!SAFE_JOB_ID_RE.test(jobId)) {
-    throw new Error(`Invalid jobId "${jobId}" for apply-sync command.`);
-  }
-  const scriptPosix = toPosixPath(path.join(pluginRoot, 'scripts', 'apply-sync.mjs'));
-  const dataDirPosix = toPosixPath(dataDir);
-  if (scriptPosix.includes('"') || dataDirPosix.includes('"')) {
-    throw new Error('Resolved paths for apply-sync command must not contain double quotes.');
-  }
+  if (!SAFE_JOB_ID_RE.test(jobId)) throw new Error(`Invalid jobId "${jobId}" for apply-sync command.`);
+  const { scriptPosix, dataDirPosix } = resolveSyncPaths(pluginRoot, dataDir);
   return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"`;
 }
 
-function synthesizeForSession(session: SessionRecord, rules: RenameRulesConfig): SynthesizeResult {
-  return synthesizeTitle(
-    {
-      conversationId: session.conversationId,
-      projectName: session.projectName,
-      gitBranchHint: session.gitBranch,
-      currentTitle: session.liveTitle,
-      firstPrompt: session.firstPrompt,
-      userTurnCount: 1,
-      touchedFiles: session.touchedFiles,
-      entities: session.entities,
-    },
-    rules
-  );
+function computeEffectiveTurns(s: SessionRecord): number {
+  return Math.max(s.userTurnCount || 0, s.touchedFiles.length > 0 || s.entities.length > 0 || s.stage >= 1 ? 2 : 1);
 }
 
-function enrichSession(session: SessionRecord, rules: RenameRulesConfig): EnrichedSession {
-  const synth = synthesizeForSession(session, rules);
-  return {
-    ...session,
-    snippet: session.outcomeSummary || session.userNote || session.firstPrompt || '',
-    candidates: synth.candidates,
-    isLowValue: isLowValuePrompt(cleanPromptText(session.firstPrompt), 1),
-  };
+function synthesizeForSession(s: SessionRecord, rules: RenameRulesConfig, effectiveTurns = computeEffectiveTurns(s)): SynthesizeResult {
+  return synthesizeTitle({
+    conversationId: s.conversationId, projectName: s.projectName, gitBranchHint: s.gitBranch,
+    currentTitle: s.liveTitle, firstPrompt: s.firstPrompt, userTurnCount: effectiveTurns,
+    touchedFiles: s.touchedFiles, entities: s.entities,
+  }, rules);
+}
+
+function enrichSession(s: SessionRecord, rules: RenameRulesConfig): EnrichedSession {
+  const turns = computeEffectiveTurns(s);
+  const synth = synthesizeForSession(s, rules, turns);
+  const hasSignal = turns >= 2 || s.touchedFiles.length > 0 || s.entities.length > 0 || Boolean(s.outcomeSummary?.trim());
+  const isLowValue = hasSignal ? false : isLowValuePrompt(cleanPromptText(s.firstPrompt), turns);
+  return { ...s, snippet: s.outcomeSummary || s.userNote || s.firstPrompt || '', candidates: synth.candidates, isLowValue };
 }
 
 function matchesSessionFilter(session: EnrichedSession, filter: SessionFilter): boolean {
@@ -120,49 +119,129 @@ function aggregateProjects(sessions: SessionRecord[]): ProjectSummary[] {
   return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
-function mapQueueSyncItem(store: CompassStore, item: QueueSyncItemInput): SyncJobItem {
-  const cid = item.conversationId.trim();
-  if (!cid) throw new Error('Each queueSync item requires a non-empty conversationId.');
-  if (item.outcomeSummary !== undefined || item.userNote !== undefined || item.locked !== undefined) {
-    store.upsertSession({
-      conversationId: cid,
-      ...(item.outcomeSummary !== undefined ? { outcomeSummary: item.outcomeSummary } : {}),
-      ...(item.userNote !== undefined ? { userNote: item.userNote } : {}),
-      ...(item.locked !== undefined ? { locked: item.locked } : {}),
-    });
-  }
+function extractJobMeta(payload: unknown): { kind: string; itemCount: number } {
+  const rec = payload as { kind?: unknown; items?: unknown[] } | null;
   return {
-    conversationId: cid,
-    annotations: {
-      ...(item.title !== undefined ? { title: item.title } : {}),
-      ...(item.pinned !== undefined ? { pinned: item.pinned } : {}),
-      ...(item.starred !== undefined ? { starred: item.starred } : {}),
-      ...(item.archived !== undefined ? { archived: item.archived } : {}),
-      ...(item.tags !== undefined ? { tags: item.tags } : {}),
-    },
-    ...(item.outcomeSummary !== undefined ? { outcomeSummary: item.outcomeSummary } : {}),
-    ...(item.userNote !== undefined ? { userNote: item.userNote } : {}),
-    ...(item.forceUnlock !== undefined ? { forceUnlock: item.forceUnlock } : {}),
+    kind: typeof rec?.kind === 'string' ? rec.kind : 'unknown',
+    itemCount: Array.isArray(rec?.items) ? rec.items.length : 0,
   };
 }
 
-function toRefineInput(conversationId: string, session: SessionRecord | null): Stage2RefineInput {
+function extractJobErrorSummary(summary: unknown): string {
+  if (!summary || typeof summary !== 'object') return '同步失败';
+  const rec = summary as { error?: unknown; outcomes?: unknown };
+  if (typeof rec.error === 'string' && rec.error.trim()) return rec.error.trim();
+  if (Array.isArray(rec.outcomes)) {
+    const errOut = rec.outcomes.find(
+      (o): o is { status?: unknown; error?: unknown } =>
+        Boolean(o) && typeof o === 'object' && (o as { status?: unknown }).status === 'error'
+    );
+    if (errOut && typeof errOut.error === 'string' && errOut.error.trim()) return errOut.error.trim();
+  }
+  return '同步失败';
+}
+
+function pickDefined<T extends object>(obj: T): Partial<T> {
+  const out: Partial<T> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) (out as Record<string, unknown>)[key] = value;
+  }
+  return out;
+}
+
+function mapQueueSyncItem(store: CompassStore, kind: 'manual-update' | 'batch-rename', item: QueueSyncItemInput): SyncJobItem {
+  const cid = item.conversationId.trim();
+  if (!cid) throw new Error('Each queueSync item requires a non-empty conversationId.');
+  const annotations: SyncJobItem['annotations'] = pickDefined({
+    title: item.title, pinned: item.pinned, starred: item.starred, archived: item.archived, tags: item.tags,
+  });
+  const localMeta = pickDefined({
+    pinned: item.pinned, starred: item.starred, archived: item.archived, tags: item.tags,
+    outcomeSummary: item.outcomeSummary, userNote: item.userNote,
+  });
+  if (kind === 'manual-update') {
+    const nextLocked = item.locked !== undefined ? item.locked : (item.title !== undefined ? true : undefined);
+    store.upsertSession({
+      conversationId: cid, ...localMeta,
+      ...(item.title !== undefined ? { liveTitle: item.title } : {}),
+      ...(nextLocked !== undefined ? { locked: nextLocked } : {}),
+      syncStatus: 'pending', syncError: null,
+    }, { touchUpdatedAt: false });
+  } else {
+    const existing = store.getSession(cid);
+    const lockedPatch = item.locked !== undefined ? { locked: item.locked } : {};
+    if (!existing?.locked || Boolean(item.forceUnlock)) {
+      store.upsertSession({
+        conversationId: cid, ...localMeta, ...lockedPatch,
+        ...(annotations.title !== undefined ? { liveTitle: annotations.title } : {}),
+        syncStatus: 'pending', syncError: null,
+      }, { touchUpdatedAt: false });
+    } else if (Object.keys(localMeta).length > 0 || item.locked !== undefined) {
+      store.upsertSession({ conversationId: cid, ...localMeta, ...lockedPatch }, { touchUpdatedAt: false });
+    }
+  }
   return {
-    conversationId,
-    projectName: session?.projectName ?? null,
-    gitBranch: session?.gitBranch ?? null,
-    currentTitle: session?.liveTitle ?? null,
-    firstPrompt: session?.firstPrompt ?? null,
-    lastUserInput: session?.userNote ?? session?.outcomeSummary ?? null,
-    userTurnCount: 2,
-    touchedFiles: session?.touchedFiles ?? [],
-    entities: session?.entities ?? [],
+    conversationId: cid, annotations,
+    ...pickDefined({ outcomeSummary: item.outcomeSummary, userNote: item.userNote, forceUnlock: item.forceUnlock, locked: item.locked }),
+  };
+}
+
+function coalescePendingManualUpdate(store: CompassStore, incoming: SyncJobItem): SyncJobItem {
+  const incomingAnnKeys = new Set(Object.keys(incoming.annotations));
+  let merged: SyncJobItem = { ...incoming, annotations: { ...incoming.annotations } };
+  for (const job of store.listPendingJobs()) {
+    const payload = job.payload as { kind?: unknown; items?: unknown } | null;
+    if (!payload || payload.kind !== 'manual-update' || !Array.isArray(payload.items) || payload.items.length !== 1) {
+      continue;
+    }
+    const oldItem = payload.items[0] as SyncJobItem | undefined;
+    if (!oldItem || oldItem.conversationId !== incoming.conversationId) continue;
+    const oldAnn = oldItem.annotations ?? {};
+    const overlapsAnn = Object.keys(oldAnn).some((k) => incomingAnnKeys.has(k));
+    const overlapsExtra =
+      (incoming.locked !== undefined && oldItem.locked !== undefined) ||
+      (incoming.outcomeSummary !== undefined && oldItem.outcomeSummary !== undefined) ||
+      (incoming.userNote !== undefined && oldItem.userNote !== undefined);
+    if (!overlapsAnn && !overlapsExtra) continue;
+    merged = {
+      ...oldItem,
+      ...merged,
+      annotations: { ...oldAnn, ...merged.annotations },
+    };
+    store.markJobStatus(job.jobId, 'cancelled', { superseded: true });
+  }
+  return merged;
+}
+
+function applyOptimisticRollback(store: CompassStore, snapshotId: string, items: SyncJobItem[]): void {
+  const selectedIds = new Set(items.map((item) => item.conversationId));
+  for (const entry of store.getSnapshotEntries(snapshotId)) {
+    if (!selectedIds.has(entry.conversationId)) continue;
+    const restoreLocked = entry.sourceKind === 'auto-rename' || entry.sourceKind === 'batch-rename'
+      ? true : (entry.prevLocked ?? false);
+    store.upsertSession({
+      conversationId: entry.conversationId, liveTitle: entry.prevTitle ?? '', tags: entry.prevTags,
+      locked: restoreLocked, stage: entry.prevStage ?? 0,
+      lastAutoTitle: restoreLocked ? null : (entry.prevLastAutoTitle ?? null),
+      syncStatus: 'pending', syncError: null,
+    }, { touchUpdatedAt: false });
+  }
+}
+
+function toRefineInput(conversationId: string, s: SessionRecord | null): Stage2RefineInput {
+  return {
+    conversationId, projectName: s?.projectName ?? null, gitBranch: s?.gitBranch ?? null,
+    currentTitle: s?.liveTitle ?? null, firstPrompt: s?.firstPrompt ?? null,
+    lastUserInput: s?.userNote ?? s?.outcomeSummary ?? null, userTurnCount: 2,
+    touchedFiles: s?.touchedFiles ?? [], entities: s?.entities ?? [],
   };
 }
 
 export class CompassService {
   readonly pluginRoot: string;
   readonly dataDir: string;
+  readonly projectsDir: string;
+  readonly brainDir: string;
   readonly dbPath: string;
   readonly rulesPath: string;
   readonly legacyRulesPath: string;
@@ -171,11 +250,14 @@ export class CompassService {
   constructor(options: CompassServiceOptions) {
     this.pluginRoot = path.resolve(options.pluginRoot);
     this.dataDir = path.resolve(options.dataDir);
+    this.projectsDir = options.projectsDir?.trim()
+      ? path.resolve(options.projectsDir) : path.join(os.homedir(), '.gemini', 'config', 'projects');
+    this.brainDir = options.brainDir?.trim()
+      ? path.resolve(options.brainDir) : path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
     this.dbPath = path.join(this.dataDir, 'index.db');
     this.rulesPath = path.join(this.dataDir, 'rename_rules.json');
-    this.legacyRulesPath = options.legacyRulesPath
-      ? path.resolve(options.legacyRulesPath)
-      : path.join(os.homedir(), '.gemini', 'companion-vault', 'rename_rules.json');
+    this.legacyRulesPath = options.legacyRulesPath?.trim()
+      ? path.resolve(options.legacyRulesPath) : path.join(os.homedir(), '.gemini', 'companion-vault', 'rename_rules.json');
     this.syncCommands = buildSyncCommands(this.pluginRoot, this.dataDir);
   }
 
@@ -184,12 +266,25 @@ export class CompassService {
     try { return fn(store); } finally { store.close(); }
   }
 
+  private ensureInitialized(store: CompassStore): void {
+    bootstrapStoreIfEmpty(store, { projectsDir: this.projectsDir, brainDir: this.brainDir });
+    if (!fs.existsSync(this.rulesPath) && fs.existsSync(this.legacyRulesPath) && !store.getSyncMeta('legacy_rules_migrated_at')) {
+      try {
+        importLegacyRulesFile(this.legacyRulesPath, this.rulesPath);
+        store.setSyncMeta('legacy_rules_migrated_at', new Date().toISOString());
+      } catch {
+        // Ignore broken legacy rules files so cold-start initialization remains safe.
+      }
+    }
+  }
+
   getState(input?: { query?: string; filter?: SessionFilter; projectId?: string; limit?: number }): CompassState {
     const filter: SessionFilter = input?.filter ?? 'all';
     const limit = Math.max(1, Math.min(input?.limit ?? 100, 500));
-    const { rules, warning: rulesWarning } = loadRulesFromFile(this.rulesPath);
 
     return this.withStore((store) => {
+      this.ensureInitialized(store);
+      const { rules, warning: rulesWarning } = loadRulesFromFile(this.rulesPath);
       const allKnown = store.listSessions({ includeArchived: true, limit: 500 });
       const projects = aggregateProjects(allKnown);
       const includeArchived = filter === 'all' || filter === 'archived';
@@ -203,71 +298,55 @@ export class CompassService {
         .filter((s) => matchesProject(s, input?.projectId) && matchesSessionFilter(s, filter))
         .slice(0, limit);
 
-      const pendingJobs = store.listPendingJobs().map((job) => {
-        const payload = job.payload as { kind?: unknown; items?: unknown[] } | null;
+      const pendingJobs = store.listPendingJobs().map((j) => ({
+        jobId: j.jobId, ...extractJobMeta(j.payload), createdAt: j.createdAt,
+      }));
+      const failedJobs: FailedJobSummary[] = store.listFailedJobs().map((j) => ({
+        jobId: j.jobId, ...extractJobMeta(j.payload),
+        createdAt: j.createdAt, updatedAt: j.updatedAt, errorSummary: extractJobErrorSummary(j.summary),
+      }));
+      const snapshots = store.listSnapshots().map((snap) => {
+        const entries = store.getSnapshotEntries(snap.snapshotId);
         return {
-          jobId: job.jobId,
-          kind: typeof payload?.kind === 'string' ? payload.kind : 'unknown',
-          itemCount: Array.isArray(payload?.items) ? payload.items.length : 0,
-          createdAt: job.createdAt,
+          snapshotId: snap.snapshotId, createdAt: snap.createdAt, entryCount: snap.entryCount,
+          sourceKind: snap.sourceKind ?? entries[0]?.sourceKind ?? null, entries,
         };
       });
 
-      const snapshots = store.listSnapshots().map((snap) => ({
-        snapshotId: snap.snapshotId,
-        createdAt: snap.createdAt,
-        entryCount: snap.entryCount,
-        entries: store.getSnapshotEntries(snap.snapshotId),
-      }));
+      const legacyRulesAutoMigrated = Boolean(store.getSyncMeta('legacy_rules_migrated_at'));
+      const legacyRulesAvailable =
+        fs.existsSync(this.legacyRulesPath) && !fs.existsSync(this.rulesPath) && !legacyRulesAutoMigrated;
 
       return {
-        ok: true,
-        sessions,
-        projects,
-        rules,
-        rulesWarning,
-        pendingJobs,
-        snapshots,
-        syncCommands: this.syncCommands,
-        legacyRulesAvailable: fs.existsSync(this.legacyRulesPath),
-        legacyRulesPath: this.legacyRulesPath,
-        dataDir: this.dataDir,
+        ok: true, sessions, projects, rules, rulesWarning, pendingJobs, failedJobs, snapshots,
+        syncCommands: this.syncCommands, legacyRulesAvailable, legacyRulesAutoMigrated,
+        legacyRulesPath: this.legacyRulesPath, dataDir: this.dataDir,
       };
     });
   }
 
   searchSessions(input: {
-    query?: string;
-    filter?: SessionFilter;
-    projectId?: string;
-    includeArchived?: boolean;
-    limit?: number;
+    query?: string; filter?: SessionFilter; projectId?: string; includeArchived?: boolean; limit?: number;
   }): { ok: true; query: string; elapsedMs: number; sessions: EnrichedSession[] } {
     const started = performance.now();
     const query = input.query ?? '';
     const filter: SessionFilter = input.filter ?? 'all';
     const limit = Math.max(1, Math.min(input.limit ?? 50, 200));
-    const includeArchived = filter === 'archived' ? true : (input.includeArchived ?? input.filter === 'all');
-    const { rules } = loadRulesFromFile(this.rulesPath);
-
-    const sessions = this.withStore((store) =>
-      store
+    const includeArchived = filter === 'archived' ? true : (input.includeArchived ?? (filter === 'all'));
+    const sessions = this.withStore((store) => {
+      this.ensureInitialized(store);
+      const { rules } = loadRulesFromFile(this.rulesPath);
+      return store
         .searchSessions(query, { includeArchived, limit: Math.min(Math.max(limit * 4, 100), 200) })
         .map((s) => enrichSession(s, rules))
         .filter((s) => matchesProject(s, input.projectId) && matchesSessionFilter(s, filter))
-        .slice(0, limit)
-    );
-
-    const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
-    return { ok: true, query, elapsedMs, sessions };
+        .slice(0, limit);
+    });
+    return { ok: true, query, elapsedMs: Math.round((performance.now() - started) * 100) / 100, sessions };
   }
 
   saveLocalMeta(input: {
-    conversationId: string;
-    outcomeSummary?: string;
-    userNote?: string;
-    locked?: boolean;
-    tags?: string[];
+    conversationId: string; outcomeSummary?: string; userNote?: string; locked?: boolean; tags?: string[];
   }): { ok: true; session: EnrichedSession } {
     const conversationId = input.conversationId.trim();
     if (!conversationId) throw new Error('conversationId is required.');
@@ -275,11 +354,8 @@ export class CompassService {
     const saved = this.withStore((store) =>
       store.upsertSession({
         conversationId,
-        ...(input.outcomeSummary !== undefined ? { outcomeSummary: input.outcomeSummary } : {}),
-        ...(input.userNote !== undefined ? { userNote: input.userNote } : {}),
-        ...(input.locked !== undefined ? { locked: input.locked } : {}),
-        ...(input.tags !== undefined ? { tags: input.tags } : {}),
-      })
+        ...pickDefined({ outcomeSummary: input.outcomeSummary, userNote: input.userNote, locked: input.locked, tags: input.tags }),
+      }, { touchUpdatedAt: false })
     );
     return { ok: true, session: enrichSession(saved, rules) };
   }
@@ -299,10 +375,14 @@ export class CompassService {
         if (!snapshotId) throw new Error('snapshotId is required for rollback jobs.');
         payload = buildRollbackJob(store, snapshotId, input.conversationIds);
         payload.jobId = jobId;
+        applyOptimisticRollback(store, snapshotId, payload.items);
       } else {
         const rawItems = input.items ?? [];
         if (rawItems.length === 0) throw new Error(`items must be non-empty for "${input.kind}" jobs.`);
-        const items = rawItems.map((item) => mapQueueSyncItem(store, item));
+        let items = rawItems.map((item) => mapQueueSyncItem(store, input.kind as 'manual-update' | 'batch-rename', item));
+        if (input.kind === 'manual-update' && items.length === 1 && items[0]) {
+          items = [coalescePendingManualUpdate(store, items[0])];
+        }
         payload = { jobId, kind: input.kind, items };
       }
 
@@ -318,6 +398,28 @@ export class CompassService {
     });
   }
 
+  manageJobs(input: { action: 'retry' | 'cancel' | 'retry_all' | 'dismiss_failed'; jobId?: string }): {
+    ok: true; action: 'retry' | 'cancel' | 'retry_all' | 'dismiss_failed';
+    affected: number; pendingCount: number; failedCount: number;
+  } {
+    return this.withStore((store) => {
+      let affected = 0;
+      if (input.action === 'retry' || input.action === 'cancel') {
+        const jobId = input.jobId?.trim();
+        if (!jobId) throw new Error(`jobId is required for manageJobs action "${input.action}".`);
+        affected = (input.action === 'retry' ? store.retryJob(jobId) : store.cancelJob(jobId)) ? 1 : 0;
+      } else {
+        for (const job of store.listFailedJobs()) {
+          if (input.action === 'retry_all' ? store.retryJob(job.jobId) : store.cancelJob(job.jobId)) affected += 1;
+        }
+      }
+      return {
+        ok: true, action: input.action, affected,
+        pendingCount: store.listPendingJobs().length, failedCount: store.listFailedJobs().length,
+      };
+    });
+  }
+
   saveRules(input: { rulesJson: string }): { ok: true; rules: RenameRulesConfig; savedAt: string } {
     const { rules } = parseRulesJson(input.rulesJson);
     writeRulesAtomic(this.rulesPath, rules);
@@ -327,66 +429,44 @@ export class CompassService {
   importLegacyRules(input: { sourcePath?: string }): { ok: true; rules: RenameRulesConfig; sourcePath: string } {
     const sourcePath = input.sourcePath?.trim() ? path.resolve(input.sourcePath.trim()) : this.legacyRulesPath;
     const rules = importLegacyRulesFile(sourcePath, this.rulesPath);
+    this.withStore((store) => { store.setSyncMeta('legacy_rules_migrated_at', new Date().toISOString()); });
     return { ok: true, rules, sourcePath };
   }
 
   sandboxPreview(input: { rulesJson?: string; limit?: number }): {
-    ok: true;
-    total: number;
-    changedCount: number;
-    rows: SandboxPreviewRow[];
+    ok: true; total: number; changedCount: number; rows: SandboxPreviewRow[];
   } {
-    const rules = input.rulesJson !== undefined && input.rulesJson.trim() !== ''
-      ? parseRulesJson(input.rulesJson).rules
-      : loadRulesFromFile(this.rulesPath).rules;
+    const rules = input.rulesJson?.trim() ? parseRulesJson(input.rulesJson).rules : loadRulesFromFile(this.rulesPath).rules;
     const limit = Math.max(1, Math.min(input.limit ?? 20, 50));
-
     const sessions = this.withStore((store) => store.listSessions({ includeArchived: true, limit }));
     const rows: SandboxPreviewRow[] = sessions.map((s) => {
       const synth = synthesizeForSession(s, rules);
       const currentTitle = s.liveTitle ?? null;
       return {
-        conversationId: s.conversationId,
-        projectName: s.projectName,
-        gitBranch: s.gitBranch,
-        currentTitle,
-        suggestedTitle: synth.title,
-        candidates: synth.candidates,
-        matchedRuleId: synth.matchedRuleId,
-        preservedExisting: synth.preservedExisting,
-        isLowValue: synth.isLowValue,
-        changed: synth.title !== (currentTitle ?? ''),
-        locked: s.locked,
+        conversationId: s.conversationId, projectName: s.projectName, gitBranch: s.gitBranch, currentTitle,
+        suggestedTitle: synth.title, candidates: synth.candidates, matchedRuleId: synth.matchedRuleId,
+        preservedExisting: synth.preservedExisting, isLowValue: synth.isLowValue,
+        changed: synth.title !== (currentTitle ?? ''), locked: s.locked,
       };
     });
     return { ok: true, total: rows.length, changedCount: rows.filter((r) => r.changed).length, rows };
   }
 
   async aiPolishBatch(input: {
-    conversationIds: string[];
-    model?: string;
-    timeoutMs?: number;
+    conversationIds: string[]; model?: string; timeoutMs?: number;
   }): Promise<{ ok: true; results: AiPolishResultItem[] }> {
     const ids = Array.from(new Set(input.conversationIds.map((id) => id.trim()).filter(Boolean))).slice(0, 20);
     if (ids.length === 0) return { ok: true, results: [] };
-
     const { rules } = loadRulesFromFile(this.rulesPath);
     const refineInputs = this.withStore((store) => ids.map((id) => toRefineInput(id, store.getSession(id))));
     const refined = await refineSessionsBatch(refineInputs, {
-      rules: rules ?? DEFAULT_RULES,
-      model: input.model,
-      timeoutMs: input.timeoutMs,
+      rules: rules ?? DEFAULT_RULES, model: input.model, timeoutMs: input.timeoutMs,
     });
-
     return {
       ok: true,
       results: refined.map(({ conversationId, result }) => ({
-        conversationId,
-        title: result.title,
-        tags: result.tags,
-        outcomeSummary: result.outcomeSummary,
-        source: result.source,
-        ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+        conversationId, title: result.title, tags: result.tags, outcomeSummary: result.outcomeSummary,
+        source: result.source, ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
         durationMs: result.durationMs,
       })),
     };

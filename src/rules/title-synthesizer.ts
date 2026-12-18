@@ -1,6 +1,19 @@
 import { compileMultiRepoRules } from './rules-loader.js';
 import { resolveEffectiveBranch } from './branch-guard.js';
+import {
+  isValidTicketEntity,
+  normalizeFinalTitle,
+  truncateVisualWidth,
+  visualWidth,
+} from './title-normalizer.js';
 import type { RenameRulesConfig, SynthesizeInput, SynthesizeResult } from './types.js';
+
+export {
+  isValidTicketEntity,
+  normalizeFinalTitle,
+  truncateVisualWidth,
+  visualWidth,
+} from './title-normalizer.js';
 
 const BRACKET_TITLE_RE = /^【([^【】]{1,34})】\s*(.+)$/;
 const PLACEHOLDER_TAG_RE = /^(?:new|untitled|chat|session|general|default|待定|未命名|新会话)$/i;
@@ -74,24 +87,19 @@ export function detectActionVerb(cleanedPrompt: string): string {
   return '';
 }
 
-function truncateText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return text.slice(0, maxChars - 1).trimEnd() + '…';
-}
-
 export function abbreviateProjectName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return 'General';
-  if (trimmed.length <= 12) return trimmed;
+  if (trimmed.length <= 12 && visualWidth(trimmed) <= 16) return trimmed;
   const segments = trimmed.split(/[-_\s./]+/).filter(Boolean);
   if (segments.length >= 2) {
-    return segments.map((s) => s[0]!.toUpperCase()).join('').slice(0, 6);
+    return segments.map((s) => (Array.from(s)[0] ?? '').toUpperCase()).join('').slice(0, 6);
   }
   const camelParts = trimmed.match(/[A-Z][a-z0-9]*/g);
   if (camelParts && camelParts.length >= 2) {
     return camelParts.map((s) => s[0]!.toUpperCase()).join('').slice(0, 6);
   }
-  return truncateText(trimmed, 10);
+  return truncateVisualWidth(trimmed, 16);
 }
 
 function findProjectAlias(rawProject: string, aliases: Record<string, string>): string | null {
@@ -140,7 +148,7 @@ function deriveTopic(
   cleanedPrompt: string,
   action: string,
   entities: string[],
-  maxTopicChars: number,
+  maxTopicWidth: number,
   currentTitle?: string | null,
   rawProjectName?: string | null
 ): string {
@@ -153,16 +161,25 @@ function deriveTopic(
   if (action && topic.startsWith(action)) {
     topic = topic.slice(action.length).replace(/^[\s:：,，]+/, '');
   }
+
   const base = topic || cleanedPrompt || existingBody || '会话整理';
-  const firstTicket = entities.find((e) => /^[A-Z]{2,10}-\d+$/.test(e));
-  const bodyBudget = firstTicket && !base.includes(firstTicket)
-    ? Math.max(6, maxTopicChars - firstTicket.length - 1)
-    : maxTopicChars;
-  topic = truncateText(base, bodyBudget);
-  if (firstTicket && !topic.includes(firstTicket) && topic.length + firstTicket.length + 1 <= 22) {
-    topic = `${topic} ${firstTicket}`;
+  const firstTicket = entities.find((e) => isValidTicketEntity(e));
+  if (firstTicket) {
+    if (base.includes(firstTicket) && visualWidth(base) <= maxTopicWidth) {
+      return base;
+    }
+    const ticketCost = visualWidth(firstTicket) + 1;
+    if (maxTopicWidth >= ticketCost + 3) {
+      const cleanedBase = base.includes(firstTicket)
+        ? base.replace(new RegExp(escapeRegExp(firstTicket), 'g'), ' ').replace(/\s+/g, ' ').trim()
+        : base;
+      if (!cleanedBase) return truncateVisualWidth(firstTicket, maxTopicWidth);
+      const prefixTopic = truncateVisualWidth(cleanedBase, maxTopicWidth - ticketCost);
+      return `${prefixTopic} ${firstTicket}`;
+    }
   }
-  return topic;
+
+  return truncateVisualWidth(base, maxTopicWidth);
 }
 
 export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig): SynthesizeResult {
@@ -189,26 +206,37 @@ export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig
   const branch = resolveEffectiveBranch(input.gitBranchHint, cleanedPrompt, customBranchRegexes);
 
   const rawPrefix = rules.includeGitBranch && branch ? `${label} · ${branch}` : label;
-  const prefix = truncateText(rawPrefix, rules.includeGitBranch ? 24 : 12);
+  const prefix = truncateVisualWidth(rawPrefix, rules.includeGitBranch ? 24 : 16);
   const action = lowValue ? '' : detectActionVerb(cleanedPrompt);
-  const baseBudget = Math.max(10, Math.min(16, 24 - (prefix.length + 2)));
   const rawBase = cleanedPrompt || '会话整理';
-  const willPrependAction = Boolean(
-    action && !/^(?:完成|继续|恢复)/.test(rawBase) && !rawBase.startsWith(action)
-  );
-  const topicBudget = willPrependAction ? Math.max(8, baseBudget - action.length - 1) : baseBudget;
+  const hasActionPrefix = Boolean(action && !/^(?:完成|继续|恢复)/.test(rawBase));
+  const actionVisualCost = hasActionPrefix ? visualWidth(action) + 1 : 0;
+  const plainBodyBudget = Math.max(12, 48 - (4 + visualWidth(prefix)));
+  const topicBudget = Math.max(10, plainBodyBudget - actionVisualCost);
+
   const topic = lowValue && current
-    ? truncateText(current, 16)
+    ? truncateVisualWidth(current, plainBodyBudget)
     : deriveTopic(cleanedPrompt, action, input.entities ?? [], topicBudget, current, input.projectName);
 
   const bodyWithAction = action && !topic.startsWith(action) && !/^(?:完成|继续|恢复)/.test(topic)
     ? `${action} ${topic}`
     : topic;
-  const primary = `【${prefix}】${bodyWithAction}`;
-  const withoutAction = `【${prefix}】${truncateText(topic, baseBudget)}`;
-  const withBranch = branch && !rules.includeGitBranch
-    ? `【${truncateText(`${label} · ${branch}`, 24)}】${truncateText(topic, 14)}`
-    : `【${truncateText(label, 12)}】${bodyWithAction}`;
+  const primary = normalizeFinalTitle(`【${prefix}】${bodyWithAction}`, { maxVisualWidth: 48 });
+  const withoutAction = normalizeFinalTitle(
+    `【${prefix}】${truncateVisualWidth(topic, plainBodyBudget)}`,
+    { maxVisualWidth: 48 }
+  );
+
+  const altPrefix = branch && !rules.includeGitBranch
+    ? truncateVisualWidth(`${label} · ${branch}`, 24)
+    : truncateVisualWidth(label, 16);
+  const altBudget = Math.max(12, 48 - (4 + visualWidth(altPrefix)));
+  const withBranch = normalizeFinalTitle(
+    branch && !rules.includeGitBranch
+      ? `【${altPrefix}】${truncateVisualWidth(topic, altBudget)}`
+      : `【${altPrefix}】${bodyWithAction}`,
+    { maxVisualWidth: 48 }
+  );
 
   const candidates = Array.from(new Set([primary, withoutAction, withBranch])).slice(0, 3);
 

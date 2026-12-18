@@ -136,8 +136,14 @@ test('Group 1 (AC-04): Stop & PreInvocation gate anti-loop & subagent isolation'
     }), true);
 
     assert.equal(shouldHandlePreInvocationEvent({
+      invocationNum: 0,
+      conversationId: 'conv-root-1',
+      lastUserInput: '修复支付网关超时问题',
+    }), false);
+    assert.equal(shouldHandlePreInvocationEvent({
       invocationNum: 1,
       conversationId: 'conv-root-1',
+      rootConversationId: 'conv-root-1',
       lastUserInput: '修复支付网关超时问题',
     }), false);
     assert.equal(shouldHandlePreInvocationEvent({
@@ -269,19 +275,21 @@ test('Group 2 (AC-01): PreInvocation Stage 1 <100ms synthesis, strict protojson,
       const jobs = store.listPendingJobs();
       assert.equal(jobs.length, 1);
       const item = jobs[0].payload.items[0];
+      assert.equal(item.stage, 1);
       assert.ok(item.annotations.title.startsWith('【payments-api】'));
       assert.ok(item.annotations.title.includes('PROJ-142'));
 
       const session = store.getSession('conv-stage1-001');
-      assert.equal(session?.stage, 1);
+      assert.equal(session?.stage, 0);
       assert.equal(session?.gitBranch, 'feat/auth-flow');
       assert.equal(session?.lastAutoTitle, null);
       assert.equal(session?.liveTitle, null);
+      assert.equal(session?.userTurnCount, 1);
     } finally {
       store.close();
     }
 
-    // Passive Stop always returns {} and preserves stage=1 while indexing signals.
+    // Passive Stop always returns {} and preserves stage=0 while indexing signals.
     const stopOut = handleStopEvent({
       conversationId: 'conv-stage1-001',
       rootConversationId: 'conv-stage1-001',
@@ -391,8 +399,9 @@ test('Group 3 (AC-06): low-value turn stays stage 0, Turn 2 meaningful prompt tr
     try {
       const jobs = store2.listPendingJobs();
       assert.equal(jobs.length, 1);
+      assert.equal(jobs[0].payload.items[0].stage, 1);
       assert.ok(jobs[0].payload.items[0].annotations.title.includes('【BW】'));
-      assert.equal(store2.getSession('conv-lowval-1')?.stage, 1);
+      assert.equal(store2.getSession('conv-lowval-1')?.stage, 0);
     } finally {
       store2.close();
     }
@@ -621,23 +630,32 @@ test('Group 5 (AC-02): Stage 2A refinement, anti-recursion, once-per-session, an
     const s2JobId = s2Msg.match(/--job\s+(stage2-[A-Za-z0-9_-]+)/)?.[1];
     assert.ok(s2JobId);
 
-    // 5.4 Turn 3 on stage === 2 returns {} (once per session).
-    assert.deepEqual(handlePreInvocationEvent({ ...basePreInput, lastUserInput: '再来一轮' }, baseOpts), {});
+    // 5.4 P0-2: Before apply-sync runs, stage stays 1 and a new PreInvocation supersedes the older pending Stage 2 job.
+    const s2RetryOut = handlePreInvocationEvent(
+      { ...basePreInput, lastUserInput: '再补充 PROJ-204' },
+      { ...baseOpts, now: () => 1700000025000 }
+    );
+    const s2RetryMsg = s2RetryOut.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    const activeS2JobId = s2RetryMsg.match(/--job\s+(stage2-[A-Za-z0-9_-]+)/)?.[1];
+    assert.ok(activeS2JobId && activeS2JobId !== s2JobId);
     const store2 = new CompassStore(path.join(dataDir, 'index.db'));
     try {
-      assert.equal(store2.getSession('conv-s2-e2e')?.stage, 2);
+      assert.equal(store2.getSession('conv-s2-e2e')?.stage, 1);
       assert.equal(store2.getSession('conv-s2-e2e')?.lastAutoTitle, stage1Title);
       assert.equal(store2.listPendingJobs().length, 1);
+      assert.equal(store2.getJob(s2JobId)?.status, 'cancelled');
     } finally { store2.close(); }
 
-    // 5.5 E2E apply-sync --stage 2 updates remote title+tags, FTS5 outcome, and locked Stage 1 skips Stage 2A.
+    // 5.5 E2E apply-sync --stage 2 updates remote title+tags, FTS5 outcome, and Turn 3 on stage === 2 returns {}.
     const refinedTitle = '【payments-api】修复 令牌刷新校验 PROJ-204';
     const { stdout: syncOut } = await runSync([
-      '--job', s2JobId, '--stage', '2', '--title', refinedTitle, '--tags', 'oauth2,PROJ-204', '--outcome', '完成令牌刷新校验与防重放加固',
+      '--job', activeS2JobId, '--stage', '2', '--title', refinedTitle, '--tags', 'oauth2,PROJ-204', '--outcome', '完成令牌刷新校验与防重放加固',
     ]);
     assert.equal(JSON.parse(syncOut).updated, 1);
     assert.equal(mock.convMap.get('conv-s2-e2e').annotations.title, refinedTitle);
     assert.deepEqual(mock.convMap.get('conv-s2-e2e').annotations.tags, ['oauth2', 'PROJ-204']);
+
+    assert.deepEqual(handlePreInvocationEvent({ ...basePreInput, lastUserInput: '再来一轮' }, baseOpts), {});
 
     const store3 = new CompassStore(path.join(dataDir, 'index.db'));
     try {
@@ -649,5 +667,101 @@ test('Group 5 (AC-02): Stage 2A refinement, anti-recursion, once-per-session, an
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     await mock.close();
+  }
+});
+
+test('Group 6 (P0-1/P0-7/P0-8/P1-2): UI drain on locked/stage2/idle, bootstrap refresh once, and userTurnCount', () => {
+  const tmpDir = makeTempDir('compass-stop-g6-');
+  try {
+    const dataDir = path.join(tmpDir, 'data');
+    const projectsDir = path.join(tmpDir, 'projects');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const baseOpts = { pluginRoot: process.cwd(), dataDir, projectsDir, env: {} };
+
+    const store = new CompassStore(path.join(dataDir, 'index.db'));
+    store.upsertSession({ conversationId: 'conv-locked', stage: 2, locked: true, liveTitle: '【P】Locked' });
+    store.setSyncMeta('needs_initial_refresh', '1');
+    store.enqueueJob('ui-job-1', {
+      kind: 'manual-update',
+      items: [{ conversationId: 'conv-locked', annotations: { pinned: true } }],
+    });
+    store.close();
+
+    // Locked/Stage2 session injects silent --drain --refresh-once once, and marks initial_refresh_attempted=1.
+    const out1 = handlePreInvocationEvent({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      conversationId: 'conv-locked',
+      rootConversationId: 'conv-locked',
+      lastUserInput: '继续优化',
+    }, baseOpts);
+    const msg1 = out1.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(msg1.includes('apply-sync.mjs'));
+    assert.ok(msg1.includes('--drain'));
+    assert.ok(msg1.includes('--refresh-once'));
+
+    // After ui-job-1 finishes, subsequent turns do NOT spam --refresh-once even if initial_refresh_done is not set.
+    const storeMid = new CompassStore(path.join(dataDir, 'index.db'));
+    assert.equal(storeMid.getSyncMeta('initial_refresh_attempted'), '1');
+    storeMid.markJobStatus('ui-job-1', 'done', { updated: 1 });
+    storeMid.close();
+
+    const out2 = handlePreInvocationEvent({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      conversationId: 'conv-locked',
+      rootConversationId: 'conv-locked',
+      lastUserInput: '再来一次',
+    }, baseOpts);
+    assert.deepEqual(out2, {});
+
+    // needs_initial_refresh without UI jobs injects --refresh-only once on low-value prompt.
+    const dataDir2 = path.join(tmpDir, 'data2');
+    const store2 = new CompassStore(path.join(dataDir2, 'index.db'));
+    store2.setSyncMeta('needs_initial_refresh', '1');
+    store2.close();
+
+    const outRefresh = handlePreInvocationEvent({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      conversationId: 'conv-lv',
+      rootConversationId: 'conv-lv',
+      lastUserInput: '你好',
+    }, { pluginRoot: process.cwd(), dataDir: dataDir2, projectsDir, env: {} });
+    const msgRefresh = outRefresh.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(msgRefresh.includes('--refresh-only'));
+
+    const outRefreshAgain = handlePreInvocationEvent({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      conversationId: 'conv-lv',
+      rootConversationId: 'conv-lv',
+      lastUserInput: '你好',
+    }, { pluginRoot: process.cwd(), dataDir: dataDir2, projectsDir, env: {} });
+    assert.deepEqual(outRefreshAgain, {});
+
+    // Passive Stop persists userTurnCount from transcript.
+    const transcriptPath = path.join(tmpDir, 't6.jsonl');
+    writeTranscript(transcriptPath, [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '第一轮需求' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', content: '收到' },
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '第二轮补充' },
+    ]);
+    handleStopEvent({
+      conversationId: 'conv-turns',
+      rootConversationId: 'conv-turns',
+      transcriptPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+    }, baseOpts);
+    const storeCheck = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      assert.equal(storeCheck.getSession('conv-turns')?.userTurnCount, 2);
+    } finally {
+      storeCheck.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

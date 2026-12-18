@@ -4,6 +4,9 @@ import { createAuxController } from './aux-view.js';
 import { createGlobalController } from './global-view.js';
 import {
   BootstrapState,
+  CompassViewTarget,
+  GlobalTab,
+  ToastOptions,
   UiBridge,
   ViewMode,
   escapeHtml,
@@ -15,14 +18,21 @@ const app = new App({ name: 'antigravity-session-compass', version: '1.0.0' }, {
 let currentState: BootstrapState | null = null;
 let canMessage = false;
 let viewMode: ViewMode = 'global';
+let hasExplicitView = false;
 let hydratedFromToolResult = false;
 let initialFetchStarted = false;
 let inFlightCalls = 0;
+
 let toastMsg = '';
 let toastTone: 'info' | 'ok' | 'err' = 'info';
+let toastUndoLabel = '撤销';
+let toastUndoFn: (() => void | Promise<void>) | null = null;
+let toastUndoing = false;
+let toastVersion = 0;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 const appRoot = document.getElementById('app') as HTMLElement;
+const GLOBAL_TABS = new Set<GlobalTab>(['search', 'batch', 'rules', 'snapshots']);
 
 function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
@@ -36,29 +46,79 @@ function isBootstrapState(data: unknown): data is BootstrapState {
   return Boolean(d.ok && Array.isArray(d.sessions) && Array.isArray(d.projects) && d.rules);
 }
 
+function clearToast(): void {
+  if (toastTimer !== undefined) {
+    clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  toastVersion++;
+  toastMsg = '';
+  toastUndoFn = null;
+  toastUndoing = false;
+  updateToastDom();
+}
+
 function updateToastDom(): void {
   const el = appRoot.querySelector<HTMLElement>('[data-main="toast"]');
   if (!el) return;
   if (!toastMsg) {
     el.style.display = 'none';
-    el.textContent = '';
+    el.innerHTML = '';
     el.className = 'sc-toast';
     return;
   }
-  el.style.display = 'block';
-  el.textContent = toastMsg;
-  el.className = `sc-toast ${toastTone === 'info' ? '' : toastTone}`;
+  el.style.display = 'flex';
+  el.className = `sc-toast ${toastTone === 'info' ? '' : toastTone}`.trim();
+  const undoBtn = toastUndoFn
+    ? `<button type="button" class="sc-btn sc-btn-xs sc-toast-undo" data-main-act="toast-undo" ${toastUndoing ? 'disabled' : ''}>${escapeHtml(toastUndoing ? '撤销中...' : toastUndoLabel)}</button>`
+    : '';
+  el.innerHTML = `<span class="sc-toast-msg">${escapeHtml(toastMsg)}</span>${undoBtn}<button type="button" class="sc-toast-close" data-main-act="toast-close" title="关闭" aria-label="关闭">×</button>`;
 }
 
-function notify(msg: string, tone: 'info' | 'ok' | 'err' = 'info'): void {
+function notify(msg: string, tone: 'info' | 'ok' | 'err' = 'info', opts?: ToastOptions): void {
+  if (toastTimer !== undefined) {
+    clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  toastVersion++;
   toastMsg = msg;
   toastTone = tone;
+  toastUndoFn = opts?.onUndo ?? null;
+  toastUndoLabel = opts?.undoLabel || '撤销';
+  toastUndoing = false;
   updateToastDom();
-  if (toastTimer !== undefined) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastMsg = '';
-    updateToastDom();
-  }, 3600);
+  const duration = opts?.durationMs ?? (opts?.onUndo ? 5000 : 3600);
+  if (duration > 0) {
+    const versionAtSchedule = toastVersion;
+    toastTimer = setTimeout(() => {
+      if (toastVersion !== versionAtSchedule || toastUndoing) return;
+      clearToast();
+    }, duration);
+  }
+}
+
+async function runToastUndo(): Promise<void> {
+  if (toastUndoing || !toastUndoFn) return;
+  const fn = toastUndoFn;
+  const runVersion = toastVersion;
+  toastUndoing = true;
+  if (toastTimer !== undefined) {
+    clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  updateToastDom();
+  try {
+    await fn();
+    if (toastVersion === runVersion) {
+      notify('已撤销', 'ok', { durationMs: 2600 });
+    }
+  } catch (err) {
+    notify(`撤销失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+  } finally {
+    if (toastVersion === runVersion) {
+      toastUndoing = false;
+    }
+  }
 }
 
 async function copyToClipboard(text: string, label = '内容'): Promise<void> {
@@ -98,7 +158,7 @@ async function callTool<T>(name: string, args: Record<string, unknown>): Promise
 
 async function sendSyncCommand(command: string, label: string): Promise<boolean> {
   if (!canMessage) {
-    notify(`${label} 已入队，请在侧栏或下一轮同步`, 'info');
+    notify(`${label} 已保存，下轮对话自动写入`, 'info');
     return false;
   }
   try {
@@ -113,7 +173,7 @@ async function sendSyncCommand(command: string, label: string): Promise<boolean>
     notify(`${label} 已触发同步`, 'ok');
     return true;
   } catch (err) {
-    notify(`${label} 发送失败: ${(err as Error).message}`, 'err');
+    notify(`${label} 发送失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
     return false;
   }
 }
@@ -130,7 +190,7 @@ async function refreshState(opts?: { query?: string; filter?: string; projectId?
       renderApp();
     }
   } catch (err) {
-    notify(`刷新状态失败: ${(err as Error).message}`, 'err');
+    notify(`刷新状态失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
   }
 }
 
@@ -146,38 +206,43 @@ const auxCtrl = createAuxController(bridge);
 const globalCtrl = createGlobalController(bridge);
 let activeContentMode: ViewMode | null = null;
 
+function applyInitialView(target: CompassViewTarget | undefined): void {
+  if (!target) return;
+  if (target === 'aux_pane') {
+    hasExplicitView = true;
+    viewMode = 'aux_pane';
+    return;
+  }
+  if (target === 'global') {
+    hasExplicitView = true;
+    viewMode = 'global';
+    return;
+  }
+  if (GLOBAL_TABS.has(target)) {
+    hasExplicitView = true;
+    viewMode = 'global';
+    globalCtrl.setInitialTab(target);
+  }
+}
+
 function renderApp(): void {
   if (!appRoot.querySelector('[data-main="view-root"]')) {
     appRoot.innerHTML = `
       <div class="sc-shell">
-        <div class="sc-topbar">
-          <div class="sc-brand">
-            <span>Session Compass</span>
-            <span class="sc-pill" data-main="mode-pill"></span>
-          </div>
-          <div class="sc-top-actions">
-            <button class="sc-btn sc-btn-xs" data-main-act="switch-mode"></button>
-          </div>
-        </div>
-        <div class="sc-toast" data-main="toast" style="display:none;"></div>
         <div data-main="view-root"></div>
+        <div class="sc-toast" data-main="toast" style="display:none;"></div>
       </div>
     `;
     appRoot.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-main-act="switch-mode"]');
-      if (!btn) return;
-      viewMode = viewMode === 'aux_pane' ? 'global' : 'aux_pane';
-      renderApp();
+      const actEl = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-main-act]');
+      if (!actEl) return;
+      if (actEl.dataset.mainAct === 'toast-undo') void runToastUndo();
+      else if (actEl.dataset.mainAct === 'toast-close') clearToast();
     });
   }
 
-  const modePill = appRoot.querySelector<HTMLElement>('[data-main="mode-pill"]');
-  const switchBtn = appRoot.querySelector<HTMLElement>('[data-main-act="switch-mode"]');
-  const viewRoot = appRoot.querySelector<HTMLElement>('[data-main="view-root"]');
-  if (modePill) modePill.textContent = viewMode === 'aux_pane' ? '侧栏热区' : '全页工作台';
-  if (switchBtn) switchBtn.textContent = viewMode === 'aux_pane' ? '切至全页视图' : '切至侧栏视图';
   updateToastDom();
-
+  const viewRoot = appRoot.querySelector<HTMLElement>('[data-main="view-root"]');
   if (!viewRoot) return;
   if (!currentState) {
     viewRoot.innerHTML = '<div class="sc-empty">正在加载会话索引...</div>';
@@ -203,10 +268,11 @@ app.ontoolresult = (params) => {
     if (isBootstrapState(payload)) {
       hydratedFromToolResult = true;
       currentState = payload;
+      applyInitialView(payload.initialView);
       renderApp();
     }
   } catch (err) {
-    notify(`初始化结果解析失败: ${(err as Error).message}`, 'err');
+    notify(`初始化结果解析失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
   }
 };
 
@@ -220,7 +286,9 @@ async function bootstrap(): Promise<void> {
     await app.connect();
     applyHostContext(app.getHostContext());
     canMessage = Boolean(app.getHostCapabilities()?.message);
-    viewMode = canMessage ? 'aux_pane' : 'global';
+    if (!hasExplicitView) {
+      viewMode = canMessage ? 'aux_pane' : 'global';
+    }
     renderApp();
 
     setTimeout(() => {
@@ -232,7 +300,7 @@ async function bootstrap(): Promise<void> {
   } catch (err) {
     const viewRoot = appRoot.querySelector<HTMLElement>('[data-main="view-root"]');
     if (viewRoot) {
-      viewRoot.innerHTML = `<div class="sc-empty">连接宿主失败: ${escapeHtml((err as Error).message)}</div>`;
+      viewRoot.innerHTML = `<div class="sc-empty">连接宿主失败: ${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
     }
   }
 }

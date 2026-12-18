@@ -1,28 +1,49 @@
 import {
   BootstrapState,
   EnrichedSession,
-  QueueSyncResult,
   SearchSessionsResult,
   SyncQueuePayload,
   UiBridge,
   debounce,
+  dispatchSyncQueue,
   escapeHtml,
+  escapeSelector,
   formatRelTime,
+  handleFailedJobsAction,
+  renderFailedJobsBanner,
+  renderSyncDot,
   truncateText,
+  undoQueuedSync,
 } from './types.js';
 
 export interface AuxController {
   render(container: HTMLElement, state: BootstrapState, canMessage: boolean): void;
 }
 
+interface PendingOverwrite {
+  cid: string;
+  title: string;
+  label: string;
+}
+
 export function createAuxController(bridge: UiBridge): AuxController {
   let query = '';
   let searchResults: EnrichedSession[] | null = null;
-  let lastCommandBanner = '';
   let latestState: BootstrapState | null = null;
   let latestCanMessage = false;
   let rootEl: HTMLElement | null = null;
+  let pendingOverwrite: PendingOverwrite | null = null;
   const savedOutcomeMap = new Map<string, string>();
+  const busyKeys = new Set<string>();
+
+  const refreshOpts = (): { query?: string } | undefined =>
+    query.trim() ? { query: query.trim() } : undefined;
+
+  function syncSearchResults(state: BootstrapState): void {
+    if (!searchResults) return;
+    const byId = new Map(state.sessions.map((s) => [s.conversationId, s]));
+    searchResults = searchResults.map((s) => byId.get(s.conversationId) ?? s);
+  }
 
   function activeSessions(state: BootstrapState): EnrichedSession[] {
     if (query.trim() && searchResults) return searchResults;
@@ -33,62 +54,79 @@ export function createAuxController(bridge: UiBridge): AuxController {
     return sorted.slice(0, 20);
   }
 
-  function renderBanner(state: BootstrapState, canMessage: boolean): string {
-    const parts: string[] = [];
-    if (state.pendingJobs.length > 0) {
-      const totalItems = state.pendingJobs.reduce((acc, j) => acc + (j.itemCount || 0), 0);
-      parts.push(`
-        <div class="sc-banner">
-          <span>待同步队列：<strong>${state.pendingJobs.length}</strong> 批（${totalItems} 项）</span>
-          <div class="sc-row">
-            <button class="sc-btn sc-btn-primary sc-btn-xs" data-act="drain-queue">
-              ${canMessage ? '一键同步队列' : '复制同步命令'}
-            </button>
-          </div>
-        </div>
-      `);
+  function findSession(cid: string): EnrichedSession | undefined {
+    const fromSearch = searchResults?.find((x) => x.conversationId === cid);
+    if (fromSearch) return fromSearch;
+    return latestState?.sessions.find((x) => x.conversationId === cid);
+  }
+
+  async function refreshActive(): Promise<void> {
+    const trimmed = query.trim();
+    if (trimmed) {
+      try {
+        const res = await bridge.callTool<SearchSessionsResult>('compass_search_sessions', {
+          query: trimmed,
+          includeArchived: true,
+          limit: 25,
+        });
+        searchResults = res.sessions ?? [];
+      } catch {
+        // Fallback to state refresh below.
+      }
     }
-    if (!canMessage && lastCommandBanner) {
-      parts.push(`
-        <div class="sc-banner">
-          <code>${escapeHtml(lastCommandBanner)}</code>
-          <button class="sc-btn sc-btn-xs" data-act="copy-cmd">复制命令</button>
-        </div>
-      `);
-    }
-    return parts.join('');
+    await bridge.refreshState(refreshOpts());
   }
 
   function renderCard(s: EnrichedSession): string {
     const id = escapeHtml(s.conversationId);
-    const titleVal = s.liveTitle || s.candidates?.[0] || '';
+    const pendingForCard = pendingOverwrite?.cid === s.conversationId ? pendingOverwrite : null;
+    const titleVal = pendingForCard ? pendingForCard.title : (s.liveTitle || s.candidates?.[0] || '');
     const chips = (s.candidates ?? []).slice(0, 3);
     const outcome = s.outcomeSummary ?? '';
     savedOutcomeMap.set(s.conversationId, outcome);
+
+    const applyBusy = busyKeys.has(`apply:${s.conversationId}`);
+    const pinBusy = busyKeys.has(`pin:${s.conversationId}`);
+    const starBusy = busyKeys.has(`star:${s.conversationId}`);
+    const archBusy = busyKeys.has(`arch:${s.conversationId}`);
+    const lockBusy = busyKeys.has(`lock:${s.conversationId}`);
 
     return `
       <div class="sc-card" data-cid="${id}">
         <div class="sc-card-head">
           <div class="sc-card-meta">
+            ${renderSyncDot(s)}
             ${s.projectName ? `<span class="sc-pill">${escapeHtml(s.projectName)}</span>` : ''}
             ${s.gitBranch ? `<span class="sc-pill sc-pill-mono">${escapeHtml(s.gitBranch)}</span>` : ''}
             ${s.isLowValue ? `<span class="sc-pill sc-pill-warn">低值</span>` : ''}
             <span class="sc-muted">${escapeHtml(formatRelTime(s.updatedAt))}</span>
           </div>
-          <button class="sc-btn sc-btn-xs" data-act="copy-title" data-cid="${id}" title="复制标题用于 Ctrl+K">复制 Ctrl+K</button>
+          <button type="button" class="sc-btn sc-btn-xs" data-act="copy-title" data-cid="${id}" title="复制标题">复制标题</button>
         </div>
 
         <div class="sc-row">
           <input class="sc-input" data-role="title-input" data-cid="${id}" value="${escapeHtml(titleVal)}" placeholder="输入或点选备选标题..." />
-          <button class="sc-btn sc-btn-primary sc-btn-xs" data-act="apply-title" data-cid="${id}">应用</button>
+          <button type="button" class="sc-btn sc-btn-primary sc-btn-xs" data-act="apply-title" data-cid="${id}" ${applyBusy ? 'disabled' : ''}>应用</button>
         </div>
+
+        ${
+          pendingForCard
+            ? `<div class="sc-confirm-bar">
+                <span>此会话已锁定，确认覆盖标题？</span>
+                <div class="sc-row">
+                  <button type="button" class="sc-btn sc-btn-primary sc-btn-xs" data-act="confirm-overwrite" data-cid="${id}" ${applyBusy ? 'disabled' : ''}>确认覆盖</button>
+                  <button type="button" class="sc-btn sc-btn-xs" data-act="cancel-overwrite" data-cid="${id}" ${applyBusy ? 'disabled' : ''}>取消</button>
+                </div>
+              </div>`
+            : ''
+        }
 
         ${
           chips.length > 0
             ? `<div class="sc-chips">${chips
                 .map(
                   (c) =>
-                    `<button class="sc-chip" data-act="pick-chip" data-cid="${id}" data-title="${escapeHtml(c)}" title="${escapeHtml(c)}">${escapeHtml(truncateText(c, 42))}</button>`
+                    `<button type="button" class="sc-chip" data-act="pick-chip" data-cid="${id}" data-title="${escapeHtml(c)}" title="${escapeHtml(c)}" ${applyBusy ? 'disabled' : ''}>${escapeHtml(truncateText(c, 42))}</button>`
                 )
                 .join('')}</div>`
             : ''
@@ -96,16 +134,16 @@ export function createAuxController(bridge: UiBridge): AuxController {
 
         <div class="sc-row" style="justify-content: space-between;">
           <div class="sc-row">
-            <button class="sc-btn sc-btn-xs sc-btn-icon ${s.pinned ? 'active' : ''}" data-act="toggle-pin" data-cid="${id}" title="置顶到侧栏顶部">📌</button>
-            <button class="sc-btn sc-btn-xs sc-btn-icon ${s.starred ? 'active' : ''}" data-act="toggle-star" data-cid="${id}" title="标星">⭐</button>
-            <button class="sc-btn sc-btn-xs sc-btn-icon ${s.archived ? 'active' : ''}" data-act="toggle-arch" data-cid="${id}" title="归档">📦</button>
-            <button class="sc-btn sc-btn-xs sc-btn-icon ${s.locked ? 'active' : ''}" data-act="toggle-lock" data-cid="${id}" title="锁定禁止自动改名">🔒</button>
+            <button type="button" class="sc-btn sc-btn-xs sc-btn-icon ${s.pinned ? 'active' : ''}" data-act="toggle-pin" data-cid="${id}" title="${s.pinned ? '取消置顶' : '置顶到侧栏顶部'}" ${pinBusy ? 'disabled' : ''}>📌</button>
+            <button type="button" class="sc-btn sc-btn-xs sc-btn-icon ${s.starred ? 'active' : ''}" data-act="toggle-star" data-cid="${id}" title="${s.starred ? '取消标星' : '标星'}" ${starBusy ? 'disabled' : ''}>⭐</button>
+            <button type="button" class="sc-btn sc-btn-xs sc-btn-icon ${s.archived ? 'active' : ''}" data-act="toggle-arch" data-cid="${id}" title="${s.archived ? '恢复归档' : '归档'}" ${archBusy ? 'disabled' : ''}>📦</button>
+            <button type="button" class="sc-btn sc-btn-xs sc-btn-icon ${s.locked ? 'active' : ''}" data-act="toggle-lock" data-cid="${id}" title="${s.locked ? '已锁定（点击解锁）' : '未锁定（点击锁定禁止自动改名）'}" ${lockBusy ? 'disabled' : ''}>${s.locked ? '🔒' : '🔓'}</button>
           </div>
           <span class="sc-muted">${escapeHtml(truncateText(s.firstPrompt, 28))}</span>
         </div>
 
         <div class="sc-meta-note">
-          <input class="sc-input" data-role="outcome-input" data-cid="${id}" value="${escapeHtml(outcome)}" placeholder="1 句人话结论（300ms 自动存本地 FTS5）" />
+          <input class="sc-input" data-role="outcome-input" data-cid="${id}" value="${escapeHtml(outcome)}" placeholder="1 句结论，输入即存" />
           <span class="sc-save-hint" data-save-hint="${id}"></span>
         </div>
       </div>
@@ -114,15 +152,31 @@ export function createAuxController(bridge: UiBridge): AuxController {
 
   function renderListOnly(): void {
     if (!rootEl || !latestState) return;
-    const listWrap = rootEl.querySelector<HTMLElement>('[data-role="aux-list-wrap"]');
     const bannerWrap = rootEl.querySelector<HTMLElement>('[data-role="aux-banner-wrap"]');
-    if (bannerWrap) bannerWrap.innerHTML = renderBanner(latestState, latestCanMessage);
+    const listWrap = rootEl.querySelector<HTMLElement>('[data-role="aux-list-wrap"]');
+    const refreshBtn = rootEl.querySelector<HTMLButtonElement>('[data-act="aux-refresh"]');
+    if (refreshBtn) refreshBtn.disabled = busyKeys.has('aux:refresh');
+    if (bannerWrap) {
+      bannerWrap.innerHTML = renderFailedJobsBanner(latestState, 'data-act', busyKeys.has('banner'));
+    }
     if (!listWrap) return;
     const items = activeSessions(latestState);
     listWrap.innerHTML =
       items.length > 0
         ? items.map(renderCard).join('')
         : '<div class="sc-empty">暂无匹配会话</div>';
+  }
+
+  async function withBusy(key: string, btn: HTMLElement | null, fn: () => Promise<void>): Promise<void> {
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
+    if (btn instanceof HTMLButtonElement) btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      busyKeys.delete(key);
+      renderListOnly();
+    }
   }
 
   const runSearch = debounce(async (q: string) => {
@@ -141,13 +195,13 @@ export function createAuxController(bridge: UiBridge): AuxController {
       searchResults = res.sessions ?? [];
       renderListOnly();
     } catch (err) {
-      bridge.notify(`检索失败: ${(err as Error).message}`, 'err');
+      bridge.notify(`检索失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
     }
   }, 220);
 
   async function saveOutcome(cid: string, value: string): Promise<void> {
     if (savedOutcomeMap.get(cid) === value) return;
-    const hint = rootEl?.querySelector<HTMLElement>(`[data-save-hint="${CSS.escape(cid)}"]`);
+    const hint = rootEl?.querySelector<HTMLElement>(`[data-save-hint="${escapeSelector(cid)}"]`);
     if (hint) hint.textContent = '保存中';
     try {
       const res = await bridge.callTool<{ ok: boolean; session: EnrichedSession }>('compass_save_local_meta', {
@@ -162,7 +216,7 @@ export function createAuxController(bridge: UiBridge): AuxController {
       if (hint) hint.textContent = '已存';
     } catch (err) {
       if (hint) hint.textContent = '失败';
-      bridge.notify(`保存结论失败: ${(err as Error).message}`, 'err');
+      bridge.notify(`保存结论失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
     }
   }
 
@@ -170,27 +224,97 @@ export function createAuxController(bridge: UiBridge): AuxController {
     void saveOutcome(cid, val);
   }, 300);
 
-  async function queueManualSync(payload: SyncQueuePayload, label: string): Promise<void> {
-    try {
-      const res = await bridge.callTool<QueueSyncResult>('compass_queue_sync', payload as unknown as Record<string, unknown>);
-      const cmd = res.drainCommand || res.command || latestState?.syncCommands.drainCommand || '';
-      if (latestCanMessage) {
-        await bridge.sendSyncCommand(cmd, label);
-        await bridge.refreshState();
-      } else {
-        lastCommandBanner = cmd;
-        bridge.notify(`${label} 已入队，请复制命令执行同步`, 'ok');
-        await bridge.refreshState();
-      }
-    } catch (err) {
-      bridge.notify(`入队失败: ${(err as Error).message}`, 'err');
-    }
+  async function executeRename(s: EnrichedSession, title: string, label: string, forceUnlock: boolean): Promise<void> {
+    const cid = s.conversationId;
+    const prevTitle = s.liveTitle;
+    const prevLocked = s.locked;
+    const payload: SyncQueuePayload = {
+      kind: 'manual-update',
+      items: [{ conversationId: cid, title, ...(forceUnlock ? { forceUnlock: true } : {}) }],
+    };
+    const res = await dispatchSyncQueue(bridge, latestState, latestCanMessage, payload, label, refreshOpts());
+    pendingOverwrite = null;
+    const msg = latestCanMessage
+      ? (res.syncTriggered ? '标题已更新' : '标题已保存，待触发同步')
+      : '标题已保存，下轮对话自动写入';
+    bridge.notify(msg, !latestCanMessage || res.syncTriggered ? 'ok' : 'info', {
+      undoLabel: '撤销',
+      onUndo: () =>
+        undoQueuedSync(
+          bridge,
+          () => latestState,
+          latestCanMessage,
+          res.jobId,
+          cid,
+          (cur) => !cur || (cur.liveTitle ?? '') !== (prevTitle ?? '') || cur.locked !== prevLocked,
+          [{ conversationId: cid, title: prevTitle ?? '', locked: prevLocked, forceUnlock: true }],
+          undefined,
+          refreshOpts()
+        ),
+    });
   }
 
-  function findSession(cid: string): EnrichedSession | undefined {
-    const fromSearch = searchResults?.find((x) => x.conversationId === cid);
-    if (fromSearch) return fromSearch;
-    return latestState?.sessions.find((x) => x.conversationId === cid);
+  function requestRename(s: EnrichedSession, title: string, label: string, triggerBtn: HTMLElement | null): void {
+    const clean = title.trim();
+    if (!clean) return;
+    if (s.locked) {
+      pendingOverwrite = { cid: s.conversationId, title: clean, label };
+      renderListOnly();
+      return;
+    }
+    void withBusy(`apply:${s.conversationId}`, triggerBtn, async () => {
+      try {
+        await executeRename(s, clean, label, false);
+      } catch (err) {
+        bridge.notify(`更新标题失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+      }
+    });
+  }
+
+  function toggleBoolSync(
+    s: EnrichedSession,
+    field: 'pinned' | 'starred' | 'archived',
+    busyPrefix: string,
+    trueMsg: string,
+    falseMsg: string,
+    btn: HTMLElement
+  ): void {
+    const cid = s.conversationId;
+    const prevVal = s[field];
+    const nextVal = !prevVal;
+    const label = nextVal ? trueMsg : falseMsg;
+    void withBusy(`${busyPrefix}:${cid}`, btn, async () => {
+      try {
+        const res = await dispatchSyncQueue(
+          bridge,
+          latestState,
+          latestCanMessage,
+          { kind: 'manual-update', items: [{ conversationId: cid, [field]: nextVal }] },
+          label,
+          refreshOpts()
+        );
+        const msg = latestCanMessage
+          ? (res.syncTriggered ? label : `${label}已保存，待触发同步`)
+          : `${label}已保存，下轮对话自动写入`;
+        bridge.notify(msg, !latestCanMessage || res.syncTriggered ? 'ok' : 'info', {
+          undoLabel: '撤销',
+          onUndo: () =>
+            undoQueuedSync(
+              bridge,
+              () => latestState,
+              latestCanMessage,
+              res.jobId,
+              cid,
+              (cur) => (cur ? cur[field] !== prevVal : true),
+              [{ conversationId: cid, [field]: prevVal }],
+              undefined,
+              refreshOpts()
+            ),
+        });
+      } catch (err) {
+        bridge.notify(`${label}失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+      }
+    });
   }
 
   function bindEvents(container: HTMLElement): void {
@@ -219,13 +343,9 @@ export function createAuxController(bridge: UiBridge): AuxController {
     container.addEventListener('keydown', (e) => {
       const target = e.target as HTMLElement | null;
       if (e.key === 'Enter' && target?.dataset.role === 'title-input' && target.dataset.cid) {
-        const title = (target as HTMLInputElement).value.trim();
-        if (title) {
-          void queueManualSync(
-            { kind: 'manual-update', items: [{ conversationId: target.dataset.cid, title, forceUnlock: true }] },
-            '应用标题'
-          );
-        }
+        e.preventDefault();
+        const s = findSession(target.dataset.cid);
+        if (s) requestRename(s, (target as HTMLInputElement).value, '应用标题', null);
       }
     });
 
@@ -236,68 +356,77 @@ export function createAuxController(bridge: UiBridge): AuxController {
       const cid = btn.dataset.cid ?? '';
 
       if (act === 'aux-refresh') {
-        void bridge.refreshState({ query: query.trim() || undefined });
+        void withBusy('aux:refresh', btn, refreshActive);
         return;
       }
-      if (act === 'drain-queue' && latestState) {
-        const cmd = latestState.syncCommands.drainCommand;
-        if (latestCanMessage) {
-          void bridge.sendSyncCommand(cmd, '排空同步队列');
-        } else {
-          lastCommandBanner = cmd;
-          void bridge.copyToClipboard(cmd, '同步命令');
-          renderListOnly();
-        }
+      if (act === 'retry-failed' || act === 'dismiss-failed') {
+        const action = act === 'retry-failed' ? 'retry_all' : 'dismiss_failed';
+        void withBusy('banner', btn, async () => {
+          try {
+            await handleFailedJobsAction(bridge, latestState, latestCanMessage, action, refreshOpts());
+          } catch (err) {
+            bridge.notify(`操作失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+          }
+        });
         return;
       }
-      if (act === 'copy-cmd' && lastCommandBanner) {
-        void bridge.copyToClipboard(lastCommandBanner, '同步命令');
-        return;
-      }
+
       const s = findSession(cid);
       if (!s) return;
 
       if (act === 'copy-title') {
-        const input = container.querySelector<HTMLInputElement>(`[data-role="title-input"][data-cid="${CSS.escape(cid)}"]`);
+        const input = container.querySelector<HTMLInputElement>(
+          `[data-role="title-input"][data-cid="${escapeSelector(cid)}"]`
+        );
         const text = input?.value.trim() || s.liveTitle || s.candidates?.[0] || '';
         void bridge.copyToClipboard(text, '会话标题');
       } else if (act === 'apply-title') {
-        const input = container.querySelector<HTMLInputElement>(`[data-role="title-input"][data-cid="${CSS.escape(cid)}"]`);
-        const title = input?.value.trim() ?? '';
-        if (!title) return;
-        void queueManualSync(
-          { kind: 'manual-update', items: [{ conversationId: cid, title, forceUnlock: true }] },
-          '应用标题'
+        const input = container.querySelector<HTMLInputElement>(
+          `[data-role="title-input"][data-cid="${escapeSelector(cid)}"]`
         );
-      } else if (act === 'pick-chip') {
-        const title = btn.dataset.title ?? '';
-        if (!title) return;
-        const input = container.querySelector<HTMLInputElement>(`[data-role="title-input"][data-cid="${CSS.escape(cid)}"]`);
-        if (input) input.value = title;
-        void queueManualSync(
-          { kind: 'manual-update', items: [{ conversationId: cid, title, forceUnlock: true }] },
-          '采纳候选标题'
+        requestRename(s, input?.value ?? '', '应用标题', btn);
+      } else if (act === 'pick-chip' && btn.dataset.title) {
+        const input = container.querySelector<HTMLInputElement>(
+          `[data-role="title-input"][data-cid="${escapeSelector(cid)}"]`
         );
+        if (input) input.value = btn.dataset.title;
+        requestRename(s, btn.dataset.title, '采纳候选标题', btn);
+      } else if (act === 'confirm-overwrite' && pendingOverwrite?.cid === cid) {
+        const pending = pendingOverwrite;
+        void withBusy(`apply:${cid}`, btn, async () => {
+          try {
+            await executeRename(s, pending.title, pending.label, true);
+          } catch (err) {
+            bridge.notify(`覆盖标题失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+          }
+        });
+      } else if (act === 'cancel-overwrite') {
+        pendingOverwrite = null;
+        renderListOnly();
       } else if (act === 'toggle-pin') {
-        void queueManualSync(
-          { kind: 'manual-update', items: [{ conversationId: cid, pinned: !s.pinned }] },
-          s.pinned ? '取消置顶' : '置顶会话'
-        );
+        toggleBoolSync(s, 'pinned', 'pin', '已置顶', '已取消置顶', btn);
       } else if (act === 'toggle-star') {
-        void queueManualSync(
-          { kind: 'manual-update', items: [{ conversationId: cid, starred: !s.starred }] },
-          s.starred ? '取消标星' : '标星会话'
-        );
+        toggleBoolSync(s, 'starred', 'star', '已标星', '已取消标星', btn);
       } else if (act === 'toggle-arch') {
-        void queueManualSync(
-          { kind: 'manual-update', items: [{ conversationId: cid, archived: !s.archived }] },
-          s.archived ? '取消归档' : '归档会话'
-        );
+        toggleBoolSync(s, 'archived', 'arch', '已归档', '已恢复归档', btn);
       } else if (act === 'toggle-lock') {
-        void bridge
-          .callTool('compass_save_local_meta', { conversationId: cid, locked: !s.locked })
-          .then(() => bridge.refreshState({ query: query.trim() || undefined }))
-          .catch((err: Error) => bridge.notify(`锁定切换失败: ${err.message}`, 'err'));
+        const prevLocked = s.locked;
+        const nextLocked = !prevLocked;
+        void withBusy(`lock:${cid}`, btn, async () => {
+          try {
+            await bridge.callTool('compass_save_local_meta', { conversationId: cid, locked: nextLocked });
+            await refreshActive();
+            bridge.notify(nextLocked ? '已锁定，禁止自动改名' : '已解锁，允许自动改名', 'ok', {
+              undoLabel: '撤销',
+              onUndo: async () => {
+                await bridge.callTool('compass_save_local_meta', { conversationId: cid, locked: prevLocked });
+                await refreshActive();
+              },
+            });
+          } catch (err) {
+            bridge.notify(`锁定切换失败: ${err instanceof Error ? err.message : String(err)}`, 'err');
+          }
+        });
       }
     });
   }
@@ -309,6 +438,7 @@ export function createAuxController(bridge: UiBridge): AuxController {
       rootEl = container;
       latestState = state;
       latestCanMessage = canMessage;
+      syncSearchResults(state);
       if (!bound) {
         bound = true;
         bindEvents(container);
@@ -317,7 +447,7 @@ export function createAuxController(bridge: UiBridge): AuxController {
         container.innerHTML = `
           <div class="sc-omnibox">
             <input class="sc-input" data-role="aux-search" value="${escapeHtml(query)}" placeholder="快搜标题 / 文件 / 分支 / 单号 / 结论..." />
-            <button class="sc-btn" data-act="aux-refresh" title="刷新会话">刷新</button>
+            <button type="button" class="sc-btn" data-act="aux-refresh" title="刷新会话">刷新</button>
           </div>
           <div data-role="aux-banner-wrap"></div>
           <div class="sc-aux-list" data-role="aux-list-wrap"></div>

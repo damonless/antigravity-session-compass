@@ -1,8 +1,33 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function ensureColumns(
+  db: DatabaseSync,
+  table: string,
+  specs: ReadonlyArray<readonly [column: string, definition: string]>
+): void {
+  if (!IDENT_RE.test(table)) {
+    throw new Error(`Invalid SQL identifier: ${table}`);
+  }
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>)
+      .map((c) => String(c.name ?? ''))
+  );
+  for (const [column, definition] of specs) {
+    if (!IDENT_RE.test(column)) {
+      throw new Error(`Invalid SQL identifier: ${table}.${column}`);
+    }
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+}
+
 export function initializeSchema(db: DatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 3000;
     PRAGMA foreign_keys = ON;
 
@@ -25,6 +50,9 @@ export function initializeSchema(db: DatabaseSync): void {
       user_note          TEXT,
       touched_files_json TEXT NOT NULL DEFAULT '[]',
       entities_json      TEXT NOT NULL DEFAULT '[]',
+      sync_status        TEXT NOT NULL DEFAULT 'synced',
+      sync_error         TEXT,
+      user_turn_count    INTEGER NOT NULL DEFAULT 0,
       updated_at         TEXT NOT NULL
     );
 
@@ -42,12 +70,16 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS snapshots (
-      snapshot_id     TEXT NOT NULL,
-      conversation_id TEXT NOT NULL,
-      prev_title      TEXT,
-      new_title       TEXT,
-      prev_tags_json  TEXT,
-      created_at      TEXT NOT NULL,
+      snapshot_id          TEXT NOT NULL,
+      conversation_id      TEXT NOT NULL,
+      prev_title           TEXT,
+      new_title            TEXT,
+      prev_tags_json       TEXT,
+      prev_locked          INTEGER NOT NULL DEFAULT 0,
+      prev_stage           INTEGER NOT NULL DEFAULT 0,
+      prev_last_auto_title TEXT,
+      source_kind          TEXT,
+      created_at           TEXT NOT NULL,
       PRIMARY KEY (snapshot_id, conversation_id)
     );
 
@@ -66,4 +98,17 @@ export function initializeSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
   `);
+
+  ensureColumns(db, 'sessions', [
+    ['sync_status', "TEXT NOT NULL DEFAULT 'synced'"],
+    ['sync_error', 'TEXT'],
+    ['user_turn_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ]);
+
+  ensureColumns(db, 'snapshots', [
+    ['prev_locked', 'INTEGER NOT NULL DEFAULT 0'],
+    ['prev_stage', 'INTEGER NOT NULL DEFAULT 0'],
+    ['prev_last_auto_title', 'TEXT'],
+    ['source_kind', 'TEXT'],
+  ]);
 }

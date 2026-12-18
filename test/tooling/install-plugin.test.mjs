@@ -110,10 +110,13 @@ test('M5-1: standalone install builds zero-node_modules bundle and passes agy pl
   }
 });
 
-test('M5-2: zero-node_modules MCP stdio server boots, exposes 9 tools, UI resource, and compass_open', async () => {
+test('M5-2: zero-node_modules MCP stdio server boots, exposes 10 tools, UI resource, and compass_open', async () => {
   const tmpRoot = makeTempDir('compass-m5-mcp-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   const tmpData = path.join(tmpRoot, 'data');
+  const tmpProjects = path.join(tmpRoot, 'empty-projects');
+  const tmpBrain = path.join(tmpRoot, 'empty-brain');
+  const tmpLegacyRules = path.join(tmpRoot, 'empty-legacy-rules.json');
   let client;
   let transport;
   try {
@@ -122,7 +125,20 @@ test('M5-2: zero-node_modules MCP stdio server boots, exposes 9 tools, UI resour
 
     transport = new StdioClientTransport({
       command: process.execPath,
-      args: ['--no-warnings', path.join(tmpPluginDir, 'dist', 'mcp', 'server.js'), '--plugin-root', tmpPluginDir, '--data-dir', tmpData],
+      args: [
+        '--no-warnings',
+        path.join(tmpPluginDir, 'dist', 'mcp', 'server.js'),
+        '--plugin-root',
+        tmpPluginDir,
+        '--data-dir',
+        tmpData,
+        '--projects-dir',
+        tmpProjects,
+        '--brain-dir',
+        tmpBrain,
+        '--legacy-rules',
+        tmpLegacyRules,
+      ],
       cwd: tmpPluginDir,
       env: { ...process.env, COMPASS_AGY_BIN: path.join(tmpRoot, 'nonexistent-agy') },
       stderr: 'pipe',
@@ -131,8 +147,8 @@ test('M5-2: zero-node_modules MCP stdio server boots, exposes 9 tools, UI resour
     await client.connect(transport);
 
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 9);
-    for (const name of ['compass_open', 'compass_import_rules', 'compass_get_state', 'compass_queue_sync']) {
+    assert.equal(tools.length, 10);
+    for (const name of ['compass_open', 'compass_import_rules', 'compass_get_state', 'compass_queue_sync', 'compass_manage_jobs']) {
       assert.ok(tools.some((t) => t.name === name), `Missing tool ${name}`);
     }
 
@@ -144,6 +160,7 @@ test('M5-2: zero-node_modules MCP stdio server boots, exposes 9 tools, UI resour
     const openRes = await client.callTool({ name: 'compass_open', arguments: {} });
     assert.ok(!openRes.isError);
     assert.equal(openRes.structuredContent?.ok, true);
+    assert.deepEqual(openRes.structuredContent?.sessions, []);
   } finally {
     if (client) await client.close().catch(() => {});
     if (transport) await transport.close().catch(() => {});

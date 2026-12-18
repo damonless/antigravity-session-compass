@@ -35,6 +35,84 @@ export function resolveDefaultSchemaPath(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'schemas', 'stage2-refine.schema.json');
 }
 
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function splitPathEntries(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PATH ?? env.Path ?? '';
+  return raw
+    .split(path.delimiter)
+    .map((entry) => entry.trim().replace(/^"+|"+$/g, ''))
+    .filter(Boolean);
+}
+
+/** Resolve Windows `.exe`/`.cmd`/`.bat` shims so `spawn(..., { shell: false })` works reliably. */
+export function resolveWindowsExecutable(
+  bin: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): { command: string; prefixArgs: string[] } {
+  if (platform !== 'win32') {
+    return { command: bin, prefixArgs: [] };
+  }
+  const trimmed = bin.trim();
+  if (!trimmed) {
+    return { command: bin, prefixArgs: [] };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.endsWith('.exe')) {
+    return { command: trimmed, prefixArgs: [] };
+  }
+
+  const comSpec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+  const hasSep = trimmed.includes('\\') || trimmed.includes('/');
+  const pathDirs = hasSep ? [] : splitPathEntries(env);
+
+  if (lower.endsWith('.cmd') || lower.endsWith('.bat')) {
+    if (hasSep) {
+      return { command: comSpec, prefixArgs: ['/d', '/s', '/c', trimmed] };
+    }
+    for (const dir of pathDirs) {
+      const candidate = path.join(dir, trimmed);
+      if (isExistingFile(candidate)) {
+        return { command: comSpec, prefixArgs: ['/d', '/s', '/c', candidate] };
+      }
+    }
+    return { command: comSpec, prefixArgs: ['/d', '/s', '/c', trimmed] };
+  }
+
+  if (hasSep) {
+    if (isExistingFile(`${trimmed}.exe`)) {
+      return { command: `${trimmed}.exe`, prefixArgs: [] };
+    }
+    for (const ext of ['.cmd', '.bat']) {
+      if (isExistingFile(`${trimmed}${ext}`)) {
+        return { command: comSpec, prefixArgs: ['/d', '/s', '/c', `${trimmed}${ext}`] };
+      }
+    }
+    return { command: trimmed, prefixArgs: [] };
+  }
+
+  for (const dir of pathDirs) {
+    const exePath = path.join(dir, `${trimmed}.exe`);
+    if (isExistingFile(exePath)) {
+      return { command: exePath, prefixArgs: [] };
+    }
+    for (const ext of ['.cmd', '.bat']) {
+      const batchPath = path.join(dir, `${trimmed}${ext}`);
+      if (isExistingFile(batchPath)) {
+        return { command: comSpec, prefixArgs: ['/d', '/s', '/c', batchPath] };
+      }
+    }
+  }
+  return { command: trimmed, prefixArgs: [] };
+}
+
 /** Build deterministic CLI arguments for headless `agy -p` structured refinement. */
 export function buildAgyRefineArgs(
   prompt: string,
@@ -92,13 +170,14 @@ export async function refineSessionWithAgy(
     return buildFallbackResult(fallback, 'schema_missing', Date.now() - startedAt, model);
   }
 
-  const prompt = buildStage2Prompt(input, fallback);
+  const prompt = buildStage2Prompt(input, fallback, rules);
   const fallbackPrefix = fallback.title.match(BRACKET_PREFIX_RE)?.[1];
   const args = buildAgyRefineArgs(prompt, schemaPath, {
     model,
     timeoutMs,
     agyArgsPrefix: options?.agyArgsPrefix,
   });
+  const resolved = resolveWindowsExecutable(agyBin, env);
 
   return new Promise<Stage2RefineResult>((resolve) => {
     let settled = false;
@@ -108,7 +187,7 @@ export async function refineSessionWithAgy(
     let child;
     try {
       // Spawn without shell to avoid Windows quoting hazards and mark internal calls against recursion.
-      child = spawn(agyBin, args, {
+      child = spawn(resolved.command, [...resolved.prefixArgs, ...args], {
         cwd: options?.cwd,
         env: { ...env, COMPASS_INTERNAL_REFINE: '1' },
         shell: false,

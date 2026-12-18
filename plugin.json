@@ -3,7 +3,7 @@
   "displayName": "Antigravity Session Compass",
   "version": "1.0.0",
   "logo": "assets/logo.svg",
-  "description": "Two-stage automatic session renaming, fresh-memory 1-second triage, and local FTS5 cross-dimensional session indexing for Antigravity.",
+  "description": "自动为 Antigravity 会话起清晰中文标题，支持全维快搜、1 秒整理结论与批量改名回滚。",
   "author": {
     "name": "damonless",
     "url": "https://github.com/damonless"
@@ -11,7 +11,8 @@
   "homepage": "https://github.com/damonless/antigravity-session-compass",
   "repository": "https://github.com/damonless/antigravity-session-compass",
   "suggestedPrompts": [
-    "Search past sessions by branch, file, or ticket ID",
-    "Review and batch-rename recent sessions"
+    "按文件、分支、单号或结论搜索历史会话",
+    "打开工作台批量整理并润色最近会话标题",
+    "查看或调整我的会话命名规则与回滚快照"
   ]
 }

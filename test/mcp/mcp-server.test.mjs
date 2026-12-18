@@ -25,7 +25,7 @@ function resolveAppHtmlFixture(tempRoot) {
   return fallback;
 }
 
-async function connectClient({ dataDir, appHtmlPath, legacyRulesPath, extraEnv = {} }) {
+async function connectClient({ dataDir, appHtmlPath, projectsDir, brainDir, legacyRulesPath, extraEnv = {} }) {
   const env = {
     ...process.env,
     COMPASS_APP_HTML: appHtmlPath,
@@ -39,10 +39,13 @@ async function connectClient({ dataDir, appHtmlPath, legacyRulesPath, extraEnv =
     REPO_ROOT,
     '--data-dir',
     dataDir,
+    '--projects-dir',
+    projectsDir ?? path.join(dataDir, '_empty-projects'),
+    '--brain-dir',
+    brainDir ?? path.join(dataDir, '_empty-brain'),
+    '--legacy-rules',
+    legacyRulesPath ?? path.join(dataDir, '_nonexistent-legacy-rules.json'),
   ];
-  if (legacyRulesPath) {
-    args.push('--legacy-rules', legacyRulesPath);
-  }
   const transport = new StdioClientTransport({
     command: process.execPath,
     args,
@@ -85,11 +88,13 @@ test('MCP Group 1 & 2: handshake, entrypoints, visibility, resource MIME/size, a
       'compass_search_sessions',
       'compass_save_local_meta',
       'compass_queue_sync',
+      'compass_manage_jobs',
       'compass_save_rules',
       'compass_import_rules',
       'compass_sandbox_preview',
       'compass_ai_polish_batch',
     ];
+    assert.equal(tools.length, 10);
     for (const name of appOnlyNames) {
       const tool = tools.find((t) => t.name === name);
       assert.ok(tool, `Missing app-only tool ${name}`);
@@ -424,6 +429,17 @@ test('MCP Group 6 (AC-02/07/11): import_legacy_rules, queue_sync (batch + rollba
     assert.ok(batchJob.command.includes('apply-sync.mjs'));
     assert.ok(batchJob.command.includes(`--job ${batchJob.jobId}`));
 
+    const batchStore = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      const afterBatch = batchStore.getSession('cid-q-1');
+      assert.equal(afterBatch?.outcomeSummary, '完成 9 个 MCP 工具注册');
+      assert.equal(afterBatch?.locked, true);
+      assert.equal(afterBatch?.liveTitle, '【compass · feat/mcp】实现 MCP 服务器');
+      assert.equal(afterBatch?.syncStatus, 'pending');
+    } finally {
+      batchStore.close();
+    }
+
     const rollbackJob = parseToolPayload(
       await client.callTool({
         name: 'compass_queue_sync',
@@ -441,7 +457,9 @@ test('MCP Group 6 (AC-02/07/11): import_legacy_rules, queue_sync (batch + rollba
     try {
       const local = verifyStore.getSession('cid-q-1');
       assert.equal(local?.outcomeSummary, '完成 9 个 MCP 工具注册');
-      assert.equal(local?.locked, true);
+      assert.equal(local?.liveTitle, '【compass】回滚前原标题');
+      assert.equal(local?.locked, false);
+      assert.equal(local?.syncStatus, 'pending');
       assert.equal(verifyStore.listPendingJobs().length, 2);
     } finally {
       verifyStore.close();
@@ -463,6 +481,307 @@ test('MCP Group 6 (AC-02/07/11): import_legacy_rules, queue_sync (batch + rollba
     assert.ok(aiRes.results[0].title.length > 0);
     assert.ok(aiRes.results[0].outcomeSummary.length > 0);
     assert.ok(aiRes.results[0].fallbackReason);
+  } finally {
+    await client.close();
+    await transport.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('MCP P0-1: queue_sync optimistic updates, locked batch skip, and manage_jobs retry_all/dismiss_failed', async () => {
+  const tempRoot = makeTempDir('compass-mcp-p01-');
+  const dataDir = path.join(tempRoot, 'data');
+  const appHtmlPath = resolveAppHtmlFixture(tempRoot);
+  const fixedUpdatedAt = '2026-12-10T01:02:03.000Z';
+
+  const seedStore = new CompassStore(path.join(dataDir, 'index.db'));
+  try {
+    seedStore.upsertSession({
+      conversationId: 'cid-opt-1',
+      projectName: 'compass',
+      liveTitle: '【compass】原标题',
+      locked: false,
+      starred: false,
+      syncStatus: 'synced',
+      updatedAt: fixedUpdatedAt,
+    });
+    seedStore.upsertSession({
+      conversationId: 'cid-locked-1',
+      projectName: 'compass',
+      liveTitle: '【compass】人工锁定标题',
+      locked: true,
+      syncStatus: 'synced',
+      updatedAt: fixedUpdatedAt,
+    });
+    seedStore.enqueueJob('job-fail-1', { kind: 'manual-update', items: [{ conversationId: 'cid-opt-1', annotations: { title: 'x' } }] });
+    seedStore.markJobStatus('job-fail-1', 'failed', { outcomes: [{ conversationId: 'cid-opt-1', status: 'error', error: 'LS offline' }] });
+    seedStore.enqueueJob('job-fail-2', { kind: 'batch-rename', items: [{ conversationId: 'cid-locked-1', annotations: { title: 'y' } }] });
+    seedStore.markJobStatus('job-fail-2', 'failed', { error: 'CSRF expired' });
+  } finally {
+    seedStore.close();
+  }
+
+  const { client, transport } = await connectClient({ dataDir, appHtmlPath });
+  try {
+    const stateBefore = parseToolPayload(await client.callTool({ name: 'compass_get_state', arguments: {} }));
+    assert.equal(stateBefore.failedJobs.length, 2);
+    assert.ok(stateBefore.failedJobs.some((j) => j.jobId === 'job-fail-1' && j.errorSummary === 'LS offline'));
+    assert.ok(stateBefore.failedJobs.some((j) => j.jobId === 'job-fail-2' && j.errorSummary === 'CSRF expired'));
+
+    const retryAll = parseToolPayload(
+      await client.callTool({ name: 'compass_manage_jobs', arguments: { action: 'retry_all' } })
+    );
+    assert.equal(retryAll.ok, true);
+    assert.equal(retryAll.affected, 2);
+    assert.equal(retryAll.failedCount, 0);
+    assert.equal(retryAll.pendingCount, 2);
+
+    const manualQueue = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: {
+          kind: 'manual-update',
+          items: [{ conversationId: 'cid-opt-1', title: '【compass】手工改名', starred: true }],
+        },
+      })
+    );
+    assert.equal(manualQueue.ok, true);
+
+    const manualSupersede = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: {
+          kind: 'manual-update',
+          items: [{ conversationId: 'cid-opt-1', title: '【compass】手工二次改名', starred: false }],
+        },
+      })
+    );
+    assert.equal(manualSupersede.ok, true);
+    assert.equal(manualSupersede.pendingCount, 2);
+
+    const batchLocked = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: {
+          kind: 'batch-rename',
+          items: [{ conversationId: 'cid-locked-1', title: '【compass】不该覆盖锁' }],
+        },
+      })
+    );
+    assert.equal(batchLocked.ok, true);
+
+    const midStore = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      const opt = midStore.getSession('cid-opt-1');
+      assert.equal(opt?.liveTitle, '【compass】手工二次改名');
+      assert.equal(opt?.starred, false);
+      assert.equal(opt?.locked, true);
+      assert.equal(opt?.syncStatus, 'pending');
+      assert.equal(opt?.updatedAt, fixedUpdatedAt);
+      assert.equal(midStore.getJob(manualQueue.jobId)?.status, 'cancelled');
+
+      const lockedSess = midStore.getSession('cid-locked-1');
+      assert.equal(lockedSess?.liveTitle, '【compass】人工锁定标题');
+
+      midStore.enqueueJob('job-fail-3', { kind: 'manual-update', items: [{ conversationId: 'cid-locked-1', annotations: { starred: true } }] });
+      midStore.markJobStatus('job-fail-3', 'failed', { error: 'Timeout' });
+    } finally {
+      midStore.close();
+    }
+
+    const cancelSingle = parseToolPayload(
+      await client.callTool({ name: 'compass_manage_jobs', arguments: { action: 'cancel', jobId: manualSupersede.jobId } })
+    );
+    assert.equal(cancelSingle.ok, true);
+    assert.equal(cancelSingle.affected, 1);
+
+    // Disjoint manual-update keys (starred then pinned) must NOT supersede each other,
+    // while overlapping keys (pinned=true then pinned=false) DO supersede the earlier pinned job.
+    const starJob = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: { kind: 'manual-update', items: [{ conversationId: 'cid-opt-1', starred: true }] },
+      })
+    );
+    const pinJob = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: { kind: 'manual-update', items: [{ conversationId: 'cid-opt-1', pinned: true }] },
+      })
+    );
+    const unpinJob = parseToolPayload(
+      await client.callTool({
+        name: 'compass_queue_sync',
+        arguments: { kind: 'manual-update', items: [{ conversationId: 'cid-opt-1', pinned: false }] },
+      })
+    );
+    const disjointStore = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      assert.equal(disjointStore.getJob(starJob.jobId)?.status, 'pending');
+      assert.equal(disjointStore.getJob(pinJob.jobId)?.status, 'cancelled');
+      assert.equal(disjointStore.getJob(unpinJob.jobId)?.status, 'pending');
+      disjointStore.cancelJob(starJob.jobId);
+      disjointStore.cancelJob(unpinJob.jobId);
+    } finally {
+      disjointStore.close();
+    }
+
+    const retrySingle = parseToolPayload(
+      await client.callTool({ name: 'compass_manage_jobs', arguments: { action: 'retry', jobId: 'job-fail-3' } })
+    );
+    assert.equal(retrySingle.ok, true);
+    assert.equal(retrySingle.affected, 1);
+    assert.equal(retrySingle.failedCount, 0);
+
+    const midStore2 = new CompassStore(path.join(dataDir, 'index.db'));
+    try {
+      midStore2.enqueueJob('job-fail-4', { kind: 'manual-update', items: [{ conversationId: 'cid-locked-1', annotations: { starred: true } }] });
+      midStore2.markJobStatus('job-fail-4', 'failed', { error: 'Timeout-4' });
+    } finally {
+      midStore2.close();
+    }
+
+    const dismiss = parseToolPayload(
+      await client.callTool({ name: 'compass_manage_jobs', arguments: { action: 'dismiss_failed' } })
+    );
+    assert.equal(dismiss.ok, true);
+    assert.equal(dismiss.affected, 1);
+    assert.equal(dismiss.failedCount, 0);
+  } finally {
+    await client.close();
+    await transport.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('MCP P0-7: cold-start bootstrap from projectsDir+brainDir and auto-migration of legacy rules', async () => {
+  const tempRoot = makeTempDir('compass-mcp-p07-');
+  const dataDir = path.join(tempRoot, 'data');
+  const projectsDir = path.join(tempRoot, 'projects');
+  const brainDir = path.join(tempRoot, 'brain');
+  const legacyRulesPath = path.join(tempRoot, 'legacy_rules.json');
+  const appHtmlPath = resolveAppHtmlFixture(tempRoot);
+
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projectsDir, 'demo-proj.json'),
+    JSON.stringify({ id: 'proj-demo', name: 'demo-app', folderUri: 'file:///C:/Work/demo-app' }),
+    'utf8'
+  );
+  const convLogDir = path.join(brainDir, 'conv-cold-1', '.system_generated', 'logs');
+  fs.mkdirSync(convLogDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(convLogDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', content: '在 C:/Work/demo-app 修复 PROJ-99 超时问题' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: '已更新 src/retry.ts' }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    legacyRulesPath,
+    JSON.stringify({ defaultFormat: '【{project}】{topic}', projectAliases: { 'demo-app': 'DemoApp' }, multiRepoRules: [] }),
+    'utf8'
+  );
+
+  const { client, transport } = await connectClient({ dataDir, appHtmlPath, projectsDir, brainDir, legacyRulesPath });
+  try {
+    const state = parseToolPayload(await client.callTool({ name: 'compass_open', arguments: {} }));
+    assert.equal(state.ok, true);
+    assert.equal(state.sessions.length, 1);
+    assert.equal(state.sessions[0].conversationId, 'conv-cold-1');
+    assert.equal(state.sessions[0].projectName, 'demo-app');
+    assert.equal(state.legacyRulesAutoMigrated, true);
+    assert.equal(state.legacyRulesAvailable, false);
+    assert.equal(state.rules.projectAliases['demo-app'], 'DemoApp');
+    assert.ok(fs.existsSync(path.join(dataDir, 'rename_rules.json')));
+  } finally {
+    await client.close();
+    await transport.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('MCP P1-2 & P1-3: archived search default, saveLocalMeta preserves updatedAt, multi-turn isLowValue, and top-5 query summary', async () => {
+  const tempRoot = makeTempDir('compass-mcp-p123-');
+  const dataDir = path.join(tempRoot, 'data');
+  const appHtmlPath = resolveAppHtmlFixture(tempRoot);
+  const stableTime = '2026-12-12T12:00:00.000Z';
+
+  const seedStore = new CompassStore(path.join(dataDir, 'index.db'));
+  try {
+    seedStore.upsertSession({
+      conversationId: 'cid-arch-1',
+      projectName: 'compass',
+      liveTitle: '【compass】归档会话排查',
+      archived: true,
+      firstPrompt: '你好',
+      userTurnCount: 1,
+      outcomeSummary: '已完成排查并归档',
+      updatedAt: stableTime,
+    });
+    seedStore.upsertSession({
+      conversationId: 'cid-multi-turn',
+      projectName: 'compass',
+      liveTitle: '【compass】多轮短首句',
+      firstPrompt: '你好',
+      userTurnCount: 2,
+      updatedAt: '2026-12-12T11:00:00.000Z',
+    });
+    seedStore.upsertSession({
+      conversationId: 'cid-single-low',
+      projectName: 'compass',
+      liveTitle: null,
+      firstPrompt: '你好',
+      userTurnCount: 1,
+      updatedAt: '2026-12-12T10:00:00.000Z',
+    });
+    for (let i = 1; i <= 6; i += 1) {
+      seedStore.upsertSession({
+        conversationId: `cid-top-${i}`,
+        projectName: 'payments',
+        gitBranch: 'feat/p1',
+        liveTitle: `【payments】限流改造 ${i}`,
+        outcomeSummary: `完成第 ${i} 项限流规则`,
+        updatedAt: new Date(Date.UTC(2026, 11, 13, 0, i, 0)).toISOString(),
+      });
+    }
+  } finally {
+    seedStore.close();
+  }
+
+  const { client, transport } = await connectClient({ dataDir, appHtmlPath });
+  try {
+    const searchRes = parseToolPayload(
+      await client.callTool({ name: 'compass_search_sessions', arguments: { query: '归档会话排查' } })
+    );
+    assert.equal(searchRes.sessions.length, 1);
+    assert.equal(searchRes.sessions[0].conversationId, 'cid-arch-1');
+
+    const metaRes = parseToolPayload(
+      await client.callTool({
+        name: 'compass_save_local_meta',
+        arguments: { conversationId: 'cid-arch-1', userNote: '保留备注不改时间戳' },
+      })
+    );
+    assert.equal(metaRes.session.updatedAt, stableTime);
+
+    const state = parseToolPayload(await client.callTool({ name: 'compass_get_state', arguments: {} }));
+    const multi = state.sessions.find((s) => s.conversationId === 'cid-multi-turn');
+    const singleLow = state.sessions.find((s) => s.conversationId === 'cid-single-low');
+    assert.equal(multi?.isLowValue, false);
+    assert.equal(singleLow?.isLowValue, true);
+
+    const openRes = await client.callTool({
+      name: 'compass_open',
+      arguments: { query: '限流改造', view: 'search' },
+    });
+    const openState = parseToolPayload(openRes);
+    assert.equal(openState.initialView, 'search');
+    const text = openRes.content[0]?.text ?? '';
+    assert.ok(text.includes('找到 6 条匹配会话（展示前 5 条）：'), `Unexpected open summary: ${text}`);
+    assert.ok(text.includes('5. '), `Expected 5 numbered lines: ${text}`);
+    assert.ok(!text.includes('6. '), `Expected at most 5 lines: ${text}`);
   } finally {
     await client.close();
     await transport.close();

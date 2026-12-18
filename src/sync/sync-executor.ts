@@ -1,4 +1,5 @@
 import type { CompassStore, SnapshotEntry } from '../index/store.js';
+import { normalizeFinalTitle } from '../rules/title-normalizer.js';
 import { isMeaningfulCustomBracketedTitle } from '../rules/title-synthesizer.js';
 import type { ConversationAnnotations, ConversationClient, RemoteConversation } from './conversation-client.js';
 
@@ -16,6 +17,10 @@ export interface SyncJobItem {
   entities?: string[];
   firstPrompt?: string;
   forceUnlock?: boolean;
+  locked?: boolean;
+  restoreLocked?: boolean;
+  restoreStage?: number;
+  restoreLastAutoTitle?: string | null;
 }
 
 export interface SyncJobPayload {
@@ -27,7 +32,13 @@ export interface SyncJobPayload {
 
 export interface SyncItemOutcome {
   conversationId: string;
-  status: 'updated' | 'skipped_locked' | 'skipped_human_edited' | 'skipped_existing_custom' | 'error';
+  status:
+    | 'updated'
+    | 'skipped_locked'
+    | 'skipped_human_edited'
+    | 'skipped_existing_custom'
+    | 'skipped_stale_stage'
+    | 'error';
   prevTitle: string | null;
   newTitle: string | null;
   error?: string;
@@ -50,7 +61,7 @@ function applyRemoteStateToStore(
   store: CompassStore,
   remote: RemoteConversation,
   extra: Partial<{
-    lastAutoTitle: string;
+    lastAutoTitle: string | null;
     locked: boolean;
     stage: number;
     outcomeSummary: string;
@@ -73,6 +84,8 @@ function applyRemoteStateToStore(
     tags: ann.tags ?? undefined,
     groupId: ann.conversationGroupId ?? undefined,
     updatedAt: remote.state?.updateTime ?? new Date().toISOString(),
+    syncStatus: 'synced',
+    syncError: null,
     ...extra,
   });
 }
@@ -92,8 +105,24 @@ export async function executeSyncJob(
       const local = store.getSession(item.conversationId);
       const liveTitle = (remote.annotations?.title ?? '').trim() || null;
 
-      if (job.kind === 'auto-rename' && !item.forceUnlock) {
+      if (job.kind === 'auto-rename' && !item.forceUnlock && item.stage !== undefined && local && item.stage < local.stage) {
+        if (local.syncStatus === 'pending') {
+          store.upsertSession({ conversationId: item.conversationId, syncStatus: 'synced', syncError: null }, { touchUpdatedAt: false });
+        }
+        outcomes.push({
+          conversationId: item.conversationId,
+          status: 'skipped_stale_stage',
+          prevTitle: liveTitle,
+          newTitle: null,
+        });
+        continue;
+      }
+
+      if ((job.kind === 'auto-rename' || job.kind === 'batch-rename') && !item.forceUnlock) {
         if (local?.locked) {
+          if (local.syncStatus === 'pending') {
+            store.upsertSession({ conversationId: item.conversationId, syncStatus: 'synced', syncError: null }, { touchUpdatedAt: false });
+          }
           outcomes.push({ conversationId: item.conversationId, status: 'skipped_locked', prevTitle: liveTitle, newTitle: null });
           continue;
         }
@@ -109,15 +138,33 @@ export async function executeSyncJob(
         }
       }
 
-      const nextTitle = item.annotations.title?.trim();
-      const updatedRemote = await client.updateConversation(item.conversationId, item.annotations);
+      const rawTitle = item.annotations.title?.trim();
+      const nextTitle =
+        rawTitle !== undefined && (job.kind === 'auto-rename' || job.kind === 'batch-rename')
+          ? normalizeFinalTitle(rawTitle, { maxVisualWidth: 48 })
+          : rawTitle;
+      const annotationsToSend: ConversationAnnotations =
+        nextTitle !== undefined
+          ? { ...item.annotations, title: nextTitle }
+          : { ...item.annotations };
 
-      if (nextTitle !== undefined && nextTitle !== liveTitle) {
+      const updatedRemote = await client.updateConversation(item.conversationId, annotationsToSend);
+
+      const prevTags = remote.annotations?.tags ?? [];
+      const tagsChangedOnRollback =
+        job.kind === 'rollback' &&
+        item.annotations.tags !== undefined &&
+        JSON.stringify(prevTags) !== JSON.stringify(item.annotations.tags);
+      if ((nextTitle !== undefined && nextTitle !== (liveTitle ?? '')) || tagsChangedOnRollback) {
         snapshotEntries.push({
           conversationId: item.conversationId,
           prevTitle: liveTitle,
-          newTitle: nextTitle,
-          prevTags: remote.annotations?.tags ?? [],
+          newTitle: nextTitle ?? liveTitle,
+          prevTags,
+          prevLocked: local?.locked ?? false,
+          prevStage: local?.stage ?? 0,
+          prevLastAutoTitle: local?.lastAutoTitle ?? null,
+          sourceKind: job.kind,
         });
       }
 
@@ -132,12 +179,17 @@ export async function executeSyncJob(
         ...(item.firstPrompt !== undefined ? { firstPrompt: item.firstPrompt } : {}),
       };
 
-      if (job.kind === 'auto-rename' && nextTitle) {
+      if ((job.kind === 'auto-rename' || job.kind === 'batch-rename') && nextTitle) {
         storeExtra.lastAutoTitle = nextTitle;
-      } else if (job.kind === 'manual-update' && nextTitle) {
-        storeExtra.locked = true;
+      } else if (job.kind === 'manual-update' && (nextTitle !== undefined || item.locked !== undefined)) {
+        storeExtra.locked = item.locked ?? true;
       } else if (job.kind === 'rollback') {
-        storeExtra.locked = false;
+        const restoreLocked = item.restoreLocked ?? true;
+        storeExtra.locked = restoreLocked;
+        if (item.restoreStage !== undefined) {
+          storeExtra.stage = item.restoreStage;
+        }
+        storeExtra.lastAutoTitle = restoreLocked ? null : (item.restoreLastAutoTitle ?? null);
       }
 
       applyRemoteStateToStore(store, updatedRemote, storeExtra);
@@ -148,18 +200,27 @@ export async function executeSyncJob(
         newTitle: updatedRemote.annotations?.title ?? nextTitle ?? liveTitle,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        store.upsertSession(
+          { conversationId: item.conversationId, syncStatus: 'failed', syncError: msg },
+          { touchUpdatedAt: false }
+        );
+      } catch {
+        // Ignore secondary DB failure when recording sync error state.
+      }
       outcomes.push({
         conversationId: item.conversationId,
         status: 'error',
         prevTitle: null,
         newTitle: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       });
     }
   }
 
   let snapshotId: string | null = null;
-  if (snapshotEntries.length > 0 && job.kind !== 'rollback') {
+  if (snapshotEntries.length > 0) {
     snapshotId = makeSnapshotId();
     store.createSnapshot(snapshotId, snapshotEntries);
   }
@@ -179,14 +240,37 @@ export async function refreshConversationsCache(
   store: CompassStore,
   pageSize = 100
 ): Promise<number> {
-  const { conversations } = await client.listConversations({ pageSize, includeArchived: true });
-  for (const conv of conversations) {
-    const local = store.getSession(conv.id);
-    const liveTitle = (conv.annotations?.title ?? '').trim();
-    const humanEdited = Boolean(local?.lastAutoTitle && liveTitle && liveTitle !== local.lastAutoTitle);
-    applyRemoteStateToStore(store, conv, humanEdited ? { locked: true } : {});
+  const maxPages = 50;
+  const seenTokens = new Set<string>();
+  let pageToken: string | undefined;
+  let totalSynced = 0;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await client.listConversations({
+      pageSize,
+      ...(pageToken ? { pageToken } : {}),
+      includeArchived: true,
+    });
+    const conversations = res.conversations ?? [];
+    for (const conv of conversations) {
+      const local = store.getSession(conv.id);
+      const liveTitle = (conv.annotations?.title ?? '').trim();
+      const humanEdited = Boolean(local?.lastAutoTitle && liveTitle && liveTitle !== local.lastAutoTitle);
+      applyRemoteStateToStore(store, conv, humanEdited ? { locked: true } : {});
+      totalSynced += 1;
+    }
+    const nextToken = res.nextPageToken?.trim();
+    if (!nextToken || seenTokens.has(nextToken)) {
+      break;
+    }
+    seenTokens.add(nextToken);
+    pageToken = nextToken;
   }
-  return conversations.length;
+
+  store.setSyncMeta('last_refresh_at', new Date().toISOString());
+  store.setSyncMeta('initial_refresh_done', '1');
+  store.setSyncMeta('needs_initial_refresh', '0');
+  return totalSynced;
 }
 
 export function buildRollbackJob(
@@ -204,13 +288,22 @@ export function buildRollbackJob(
 
   return {
     kind: 'rollback',
-    items: selected.map((e) => ({
-      conversationId: e.conversationId,
-      annotations: {
-        title: e.prevTitle ?? '',
-        ...(e.prevTags.length > 0 ? { tags: e.prevTags } : {}),
-      },
-      forceUnlock: true,
-    })),
+    items: selected.map((e) => {
+      const restoreLocked =
+        e.sourceKind === 'auto-rename' || e.sourceKind === 'batch-rename'
+          ? true
+          : (e.prevLocked ?? false);
+      return {
+        conversationId: e.conversationId,
+        annotations: {
+          title: e.prevTitle ?? '',
+          tags: e.prevTags ?? [],
+        },
+        forceUnlock: true,
+        restoreLocked,
+        restoreStage: e.prevStage ?? 0,
+        restoreLastAutoTitle: e.prevLastAutoTitle ?? null,
+      };
+    }),
   };
 }

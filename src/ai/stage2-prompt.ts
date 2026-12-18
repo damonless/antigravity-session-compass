@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { DEFAULT_RULES } from '../rules/rules-loader.js';
+import { normalizeFinalTitle } from '../rules/title-normalizer.js';
 import { cleanPromptText, isLowValuePrompt, synthesizeTitle } from '../rules/title-synthesizer.js';
 import type { RenameRulesConfig } from '../rules/types.js';
 
@@ -112,32 +113,62 @@ export function buildStage2Fallback(
     collapseWhitespace(synth.topic) || '已完成会话初步整理';
 
   return {
-    title: truncateText(collapseWhitespace(synth.title), 48),
+    title: normalizeFinalTitle(synth.title, { maxVisualWidth: 48 }),
     tags,
     outcomeSummary: truncateText(collapseWhitespace(rawSummary), 140),
   };
 }
 
+function buildAliasesHint(input: Stage2RefineInput, rules: RenameRulesConfig): string | null {
+  const hints: string[] = [];
+  const rawProject = (input.projectName ?? '').trim().toLowerCase();
+  const aliasEntries = Object.entries(rules.projectAliases ?? {});
+  aliasEntries.sort(([a], [b]) => {
+    const aMatch = rawProject && a.toLowerCase() === rawProject ? -1 : 0;
+    const bMatch = rawProject && b.toLowerCase() === rawProject ? -1 : 0;
+    return aMatch - bMatch;
+  });
+  for (const [k, v] of aliasEntries.slice(0, 6)) {
+    hints.push(`${k}=>${v}`);
+  }
+
+  const haystack = `${input.projectName ?? ''} ${input.firstPrompt ?? ''} ${input.lastUserInput ?? ''}`.toLowerCase();
+  for (const rule of rules.multiRepoRules ?? []) {
+    if (rule.modelMatchers.some((m) => haystack.includes(m.toLowerCase()))) {
+      hints.push(`${rule.displayName}[${rule.modelMatchers.slice(0, 3).join('/')}]`);
+    }
+  }
+  return hints.length > 0 ? hints.join(', ') : null;
+}
+
 /** Build a compact structured prompt for Stage 2B headless refinement. */
-export function buildStage2Prompt(input: Stage2RefineInput, fallback: Stage2RefineOutput): string {
+export function buildStage2Prompt(
+  input: Stage2RefineInput,
+  fallback: Stage2RefineOutput,
+  rules: RenameRulesConfig = DEFAULT_RULES
+): string {
   const expectedPrefix = fallback.title.match(BRACKET_PREFIX_RE)?.[1] ?? '';
   const firstPrompt = truncateText(cleanPromptText(input.firstPrompt) || collapseWhitespace(input.firstPrompt ?? ''), 400);
   const lastUserInput = truncateText(cleanPromptText(input.lastUserInput) || collapseWhitespace(input.lastUserInput ?? ''), 300);
   const files = (input.touchedFiles ?? []).slice(0, 10);
   const entities = (input.entities ?? []).slice(0, 10);
+  const aliasesHint = buildAliasesHint(input, rules);
 
   return [
     'Refine this coding session metadata into high-entropy, concise search fields.',
     'Output ONLY valid JSON matching {"title","tags","outcomeSummary"} with no extra keys.',
     `Project: ${input.projectName?.trim() || 'General'}`,
     `GitBranch: ${input.gitBranch?.trim() || 'none'}`,
+    `DefaultFormat: ${rules.defaultFormat}`,
+    `IncludeGitBranch: ${rules.includeGitBranch ? 'true' : 'false'}`,
+    ...(aliasesHint ? [`AliasesHint: ${aliasesHint}`] : []),
     `RequiredTitlePrefix: ${expectedPrefix || 'none'}`,
     `FallbackTitle: ${fallback.title}`,
     `FirstPrompt: ${firstPrompt || 'none'}`,
     `LastUserInput: ${lastUserInput || 'none'}`,
     `TouchedFiles: ${files.length > 0 ? files.join(', ') : 'none'}`,
     `Entities: ${entities.length > 0 ? entities.join(', ') : 'none'}`,
-    'Constraints: title <= 28 chars preserving RequiredTitlePrefix; tags <= 5 items (each <= 24 chars); outcomeSummary 1 sentence <= 140 chars.',
+    'Constraints: write concise Chinese topic/outcome; title <= 28 chars (visual width <= 48) preserving RequiredTitlePrefix; tags <= 5 items (each <= 24 chars); outcomeSummary 1 Chinese sentence <= 140 chars.',
   ].join('\n');
 }
 
@@ -178,14 +209,14 @@ export function parseAndValidateStage2Output(
     if (!ALLOWED_KEYS.has(key)) return { ok: false, error: `unexpected_key:${key}` };
   }
   if (typeof payload.title !== 'string') return { ok: false, error: 'invalid_title_type' };
-  let title = collapseWhitespace(payload.title);
-  if (title.length < 2) return { ok: false, error: 'title_too_short' };
+  const cleanedTitle = collapseWhitespace(payload.title);
+  if (cleanedTitle.length < 2) return { ok: false, error: 'title_too_short' };
 
-  const prefix = fallbackTitlePrefix?.trim() ?? '';
-  if (prefix && !title.includes('【')) {
-    title = `${prefix.startsWith('【') ? prefix : `【${prefix}】`}${title}`;
-  }
-  title = truncateText(title, 48);
+  const title = normalizeFinalTitle(cleanedTitle, {
+    requiredPrefix: fallbackTitlePrefix,
+    maxVisualWidth: 48,
+  });
+  if (title.length < 2) return { ok: false, error: 'title_too_short' };
 
   if (!Array.isArray(payload.tags) || payload.tags.some((item) => typeof item !== 'string')) {
     return { ok: false, error: 'invalid_tags' };
@@ -210,6 +241,7 @@ export function buildStage2AContinuationReason(params: {
     `[antigravity-session-compass] Stage 2A semantic refinement queued (once per session; signals: ${params.touchedFiles.length} files, ${params.entities.length} entities).`,
     `Keep required prefix ${bracketPrefix} and keep refined title <= 28 chars (fallback: "${params.fallbackTitle}").`,
     'Silently run this single command via run_command BEFORE writing your final user-facing reply, and do NOT mention it in your reply:',
-    `${params.command} --stage 2 --title "<refined title>" --tags "<tag1,tag2>" --outcome "<1-sentence outcome>"`,
+    `${params.command} --stage 2 --title '<refined title>' --tags '<tag1,tag2>' --outcome '<1-sentence outcome>'`,
+    "Note: if title/outcome contains quotes or '$', pass --meta-b64 <base64-utf8-json> instead.",
   ].join('\n');
 }
