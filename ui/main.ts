@@ -13,7 +13,7 @@ import {
   extractToolPayload,
 } from './types.js';
 
-const app = new App({ name: 'antigravity-session-compass', version: '1.0.0' }, {});
+const app = new App({ name: 'antigravity-session-compass', version: '1.1.0' }, {});
 
 let currentState: BootstrapState | null = null;
 let canMessage = false;

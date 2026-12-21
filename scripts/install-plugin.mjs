@@ -19,7 +19,7 @@ const REQUIRED_RUNTIME_FILES = [
 ];
 
 function parseArgs(argv) {
-  const opts = { targetDir: DEFAULT_TARGET, skipBuild: false, validate: false, check: false, uninstall: false };
+  const opts = { targetDir: DEFAULT_TARGET, skipBuild: false, validate: false, check: false, uninstall: false, json: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--target' || arg === '--stage') {
@@ -31,6 +31,7 @@ function parseArgs(argv) {
     else if (arg === '--validate') opts.validate = true;
     else if (arg === '--check') opts.check = true;
     else if (arg === '--uninstall') opts.uninstall = true;
+    else if (arg === '--json') opts.json = true;
     else throw new Error(`Unknown CLI argument: ${arg}`);
   }
   if (opts.check && opts.uninstall) throw new Error('--check and --uninstall cannot be used together.');
@@ -249,6 +250,41 @@ async function installPlugin(opts) {
   }
 }
 
+function formatHumanOutput(summary) {
+  const mcpKiB = (summary.mcpBundleBytes / 1024).toFixed(1);
+  const uiKiB = (summary.uiHtmlBytes / 1024).toFixed(1);
+  const validateText = summary.validated
+    ? '已通过 agy plugin validate --strict（0 告警）'
+    : '未执行校验（可加 --validate 校验）';
+  if (summary.mode === 'uninstall') {
+    return [
+      `Antigravity Session Compass v${summary.version} 已卸载`,
+      `移除目录: ${summary.target}`,
+      '数据保留: 会话索引 (index.db) 与私有规则 (rename_rules.json) 仍保留在宿主 ${PLUGIN_DATA} 数据目录（常见为 ~/.gemini/antigravity/plugin_data/session-compass，独立运行回退 ~/.gemini/plugin-data/session-compass），不会被删除。',
+      '提示: 机器解析输出请加 --json。',
+    ].join('\n') + '\n';
+  }
+  if (summary.mode === 'check') {
+    return [
+      `Antigravity Session Compass v${summary.version} 校验正常`,
+      `安装目录: ${summary.target}`,
+      `产物大小: MCP ${mcpKiB} KiB · UI ${uiKiB} KiB`,
+      `校验状态: ${validateText}`,
+      '提示: 机器解析输出请加 --json。',
+    ].join('\n') + '\n';
+  }
+  return [
+    `Antigravity Session Compass v${summary.version} 安装成功`,
+    `安装目录: ${summary.target}`,
+    `产物大小: MCP ${mcpKiB} KiB · UI ${uiKiB} KiB`,
+    `校验状态: ${validateText}`,
+    '数据保留: 会话索引 (index.db) 与私有规则 (rename_rules.json) 独立存放于宿主 ${PLUGIN_DATA}（常见为 ~/.gemini/antigravity/plugin_data/session-compass，独立运行回退 ~/.gemini/plugin-data/session-compass）；重装、升级或卸载均不会删除历史数据。',
+    '推荐权限白名单（复制至命令允许列表即可免弹窗静默写回）:',
+    '  command(node *apply-sync.mjs*)',
+    '后续步骤: 在 Antigravity 客户端刷新 MCP 或打开左侧栏 / 侧栏的 Session Compass 即可使用（机器解析输出请加 --json）。',
+  ].join('\n') + '\n';
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   let summary;
@@ -261,7 +297,7 @@ async function main() {
   } else {
     summary = await installPlugin(opts);
   }
-  process.stdout.write(JSON.stringify(summary) + '\n');
+  process.stdout.write(opts.json ? JSON.stringify(summary) + '\n' : formatHumanOutput(summary));
 }
 
 main().catch((err) => {

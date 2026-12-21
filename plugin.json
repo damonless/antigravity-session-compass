@@ -1,7 +1,7 @@
 {
   "name": "session-compass",
   "displayName": "Antigravity Session Compass",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "logo": "assets/logo.svg",
   "description": "自动为 Antigravity 会话起清晰中文标题，支持全维快搜、1 秒整理结论与批量改名回滚。",
   "author": {

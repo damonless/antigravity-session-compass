@@ -81,13 +81,13 @@ test('M5-1: standalone install builds zero-node_modules bundle and passes agy pl
   try {
     const { stdout } = await execFileAsync(
       process.execPath,
-      [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build', '--validate'],
+      [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build', '--validate', '--json'],
       { cwd: REPO_ROOT }
     );
     const summary = JSON.parse(stdout);
     assert.equal(summary.ok, true);
     assert.equal(summary.mode, 'install');
-    assert.equal(summary.version, '1.0.0');
+    assert.equal(summary.version, '1.1.0');
     assert.equal(summary.validated, true);
     assert.ok(summary.mcpBundleBytes > 0);
     assert.ok(summary.uiHtmlBytes > 0 && summary.uiHtmlBytes < 1024 * 1024);
@@ -257,7 +257,7 @@ test('M5-4: --uninstall deletes session-compass target and refuses unrelated dir
 
     const { stdout } = await execFileAsync(
       process.execPath,
-      [INSTALL_SCRIPT, '--uninstall', '--target', tmpPluginDir],
+      [INSTALL_SCRIPT, '--uninstall', '--target', tmpPluginDir, '--json'],
       { cwd: REPO_ROOT }
     );
     const res = JSON.parse(stdout);
@@ -270,6 +270,55 @@ test('M5-4: --uninstall deletes session-compass target and refuses unrelated dir
       (err) => typeof err?.code === 'number' && err.code !== 0
     );
     assert.equal(fs.existsSync(path.join(unrelatedDir, 'keep.txt')), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('M5-5: default output is human-friendly Chinese guide while --json preserves machine JSON', async () => {
+  const tmpRoot = makeTempDir('compass-m5-output-');
+  const tmpPluginDir = path.join(tmpRoot, 'session-compass');
+  try {
+    const { stdout: installOut } = await execFileAsync(
+      process.execPath,
+      [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build'],
+      { cwd: REPO_ROOT }
+    );
+    assert.equal(installOut.trimStart().startsWith('{'), false);
+    assert.ok(installOut.includes('1.1.0'));
+    assert.ok(installOut.includes('command(node *apply-sync.mjs*)'));
+    assert.ok(installOut.includes('index.db'));
+    assert.ok(installOut.includes('rename_rules.json'));
+    assert.ok(installOut.includes('--json'));
+
+    const { stdout: checkOut } = await execFileAsync(
+      process.execPath,
+      [INSTALL_SCRIPT, '--check', '--target', tmpPluginDir],
+      { cwd: REPO_ROOT }
+    );
+    assert.equal(checkOut.trimStart().startsWith('{'), false);
+    assert.ok(checkOut.includes('1.1.0'));
+    assert.ok(checkOut.includes(tmpPluginDir));
+
+    const { stdout: checkJsonOut } = await execFileAsync(
+      process.execPath,
+      [INSTALL_SCRIPT, '--check', '--target', tmpPluginDir, '--json'],
+      { cwd: REPO_ROOT }
+    );
+    const checkSummary = JSON.parse(checkJsonOut);
+    assert.equal(checkSummary.ok, true);
+    assert.equal(checkSummary.mode, 'check');
+    assert.equal(checkSummary.version, '1.1.0');
+
+    const { stdout: uninstallOut } = await execFileAsync(
+      process.execPath,
+      [INSTALL_SCRIPT, '--uninstall', '--target', tmpPluginDir],
+      { cwd: REPO_ROOT }
+    );
+    assert.equal(uninstallOut.trimStart().startsWith('{'), false);
+    assert.ok(uninstallOut.includes('index.db'));
+    assert.ok(uninstallOut.includes('rename_rules.json'));
+    assert.equal(fs.existsSync(tmpPluginDir), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

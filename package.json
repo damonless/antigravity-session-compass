@@ -1,6 +1,6 @@
 {
   "name": "antigravity-session-compass",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Antigravity 2.0 MCP App + Lifecycle Hook plugin for two-stage automatic session renaming, fresh-memory triage, and FTS5 cross-dimensional session indexing.",
