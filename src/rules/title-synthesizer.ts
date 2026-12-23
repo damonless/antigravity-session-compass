@@ -1,16 +1,20 @@
 import { compileMultiRepoRules } from './rules-loader.js';
 import { resolveEffectiveBranch } from './branch-guard.js';
 import {
-  isValidTicketEntity,
   normalizeFinalTitle,
+  sanitizeBracketTag,
   truncateVisualWidth,
   visualWidth,
 } from './title-normalizer.js';
 import type { RenameRulesConfig, SynthesizeInput, SynthesizeResult } from './types.js';
 
 export {
+  extractBracketTag,
   isValidTicketEntity,
   normalizeFinalTitle,
+  sameBracketTag,
+  sanitizeBracketTag,
+  titleBigramSimilarity,
   truncateVisualWidth,
   visualWidth,
 } from './title-normalizer.js';
@@ -18,20 +22,8 @@ export {
 const BRACKET_TITLE_RE = /^【([^【】]{1,34})】\s*(.+)$/;
 const PLACEHOLDER_TAG_RE = /^(?:new|untitled|chat|session|general|default|待定|未命名|新会话)$/i;
 const LOW_VALUE_RE = /^(?:你好|您好|hi|hello|hey|ok|okay|好的|收到|谢谢|感谢|继续|继续上次|test|测试|ping|1|嗯|哦)[!！。.?\s]*$/i;
-
-const ACTION_RULES: Array<[RegExp, string]> = [
-  [/修复|fix|bug|报错|异常|崩溃|超时|失败/i, '修复'],
-  [/排查|定位|debug|诊断|为啥|为什么|原因/i, '排查'],
-  [/调研|头脑风暴|可行性|对比|research|spike/i, '调研'],
-  [/设计|架构|方案|prd|规划|蓝图/i, '设计'],
-  [/重构|refactor|清理|瘦身|拆分/i, '重构'],
-  [/评审|review|审计|audit|挑刺/i, '评审'],
-  [/迁移|移植|同步|sync|port/i, '迁移'],
-  [/新增|实现|开发|搭建|建仓|feat|add|implement/i, '实现'],
-  [/优化|性能|加速|perf|optimize/i, '优化'],
-  [/测试|单测|回归|验收|test|verify/i, '测试'],
-  [/文档|readme|doc|说明/i, '文档'],
-];
+const ARCHIVE_SUFFIX_RE = /(?:\s*\((?:archive|archived|bak|old|backup)\)|\s*\[(?:archive|archived|bak|old|backup)\]|[-_\s]+(?:archive|archived|bak|old|backup))$/i;
+const GENERIC_TOOL_SUFFIX_RE = /-(?:agy-copilot|copilot|plugin|mcp|cli|app|agent)$/i;
 
 export function cleanPromptText(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -42,7 +34,8 @@ export function cleanPromptText(raw: string | null | undefined): string {
   }
   text = text
     .replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*$/i, '');
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*$/i, '')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ');
 
   const goalMatch = text.match(/(?:^|\n)\s*[-*•]?\s*核心目标\s*[:：]\s*(.+)/);
   if (goalMatch?.[1]) {
@@ -55,11 +48,28 @@ export function cleanPromptText(raw: string | null | undefined): string {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/@\[[^\]]+\]/g, ' ')
     .replace(/file:\/\/\/[^\s]+/gi, ' ')
-    .replace(/[A-Za-z]:\\[^\s]+/g, ' ')
-    .replace(/^\/[a-z0-9_-]+\s*/i, '')
+    .replace(/[A-Za-z]:\\[^\s,，。；;]+/g, ' ');
+
+  // Loop until all leading/stacked slash commands and stray "/" tokens are removed.
+  for (let i = 0; i < 12; i += 1) {
+    const next = text
+      .replace(/(?:^|\s)\/[a-z][a-z0-9_:-]*\b/gi, ' ')
+      .replace(/(?:^|\s)\/(?=\s|$)/g, ' ');
+    if (next === text) break;
+    text = next;
+  }
+
+  text = text
     .replace(/^[#>*\-\d.]+\s+/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
+
+  text = text
+    .replace(/^(?:请查看@?你的会话了解背景|请查看该会话了解背景|查看@?该会话了解背景|查看该会话了解背景)[，,。:：\s]*/i, '')
+    .replace(/^[A-Za-z0-9_.-]{2,36}\s*分支[。，,：:\s]+/i, '')
+    .replace(/[？?。！!]+$/g, '')
+    .trim();
+
   return text;
 }
 
@@ -79,27 +89,39 @@ export function isLowValuePrompt(cleanedPrompt: string, userTurnCount = 1): bool
   return LOW_VALUE_RE.test(cleanedPrompt);
 }
 
-export function detectActionVerb(cleanedPrompt: string): string {
-  const head = cleanedPrompt.slice(0, 24);
-  for (const [pattern, verb] of ACTION_RULES) {
-    if (pattern.test(head)) return verb;
-  }
-  return '';
-}
-
 export function abbreviateProjectName(name: string): string {
-  const trimmed = name.trim();
-  if (!trimmed) return 'General';
-  if (trimmed.length <= 12 && visualWidth(trimmed) <= 16) return trimmed;
-  const segments = trimmed.split(/[-_\s./]+/).filter(Boolean);
+  let cleaned = String(name ?? '').trim();
+  if (!cleaned) return 'General';
+  cleaned = cleaned.replace(ARCHIVE_SUFFIX_RE, '').trim() || cleaned;
+
+  const toolStripped = cleaned.replace(GENERIC_TOOL_SUFFIX_RE, '').trim();
+  if (
+    toolStripped &&
+    toolStripped !== cleaned &&
+    !/[-_\s./]/.test(toolStripped) &&
+    visualWidth(toolStripped) <= 12
+  ) {
+    return toolStripped;
+  }
+
+  if (cleaned.length <= 10 && visualWidth(cleaned) <= 12) return cleaned;
+
+  const segments = cleaned.split(/[-_\s./()\[\]]+/).filter(Boolean);
   if (segments.length >= 2) {
-    return segments.map((s) => (Array.from(s)[0] ?? '').toUpperCase()).join('').slice(0, 6);
+    const abbr = segments
+      .map((s) => (/^[A-Z0-9]{2,4}$/.test(s) ? s : (Array.from(s)[0] ?? '').toUpperCase()))
+      .join('')
+      .slice(0, 8);
+    if (abbr.length >= 2) return abbr;
   }
-  const camelParts = trimmed.match(/[A-Z][a-z0-9]*/g);
+  const camelParts = cleaned.match(/[A-Z]{2,4}(?![a-z])|[A-Z][a-z0-9]*/g);
   if (camelParts && camelParts.length >= 2) {
-    return camelParts.map((s) => s[0]!.toUpperCase()).join('').slice(0, 6);
+    return camelParts
+      .map((s) => (/^[A-Z0-9]{2,4}$/.test(s) ? s : s[0]!.toUpperCase()))
+      .join('')
+      .slice(0, 8);
   }
-  return truncateVisualWidth(trimmed, 16);
+  return truncateVisualWidth(cleaned, 12);
 }
 
 function findProjectAlias(rawProject: string, aliases: Record<string, string>): string | null {
@@ -123,8 +145,7 @@ function resolveProjectLabel(
   const compiled = compileMultiRepoRules(rules.multiRepoRules);
   const haystack = `${rawProject} ${cleanedPrompt}`.toLowerCase();
   for (const rule of compiled) {
-    const matched = rule.modelMatchers.some((m) => haystack.includes(m.toLowerCase()));
-    if (matched) {
+    if (rule.modelMatchers.some((m) => haystack.includes(m.toLowerCase()))) {
       return {
         label: rule.displayName,
         matchedRuleId: rule.id,
@@ -140,46 +161,31 @@ function resolveProjectLabel(
   };
 }
 
+function isUsableSummaryText(text: string | null | undefined): text is string {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed.length < 2) return false;
+  if (trimmed.startsWith('/') || trimmed.includes('…') || trimmed.includes('请查看@')) return false;
+  if (PLACEHOLDER_TAG_RE.test(trimmed)) return false;
+  return !isLowValuePrompt(trimmed, 2);
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function deriveTopic(
+  preferredSummary: string | null,
   cleanedPrompt: string,
-  action: string,
-  entities: string[],
   maxTopicWidth: number,
-  currentTitle?: string | null,
   rawProjectName?: string | null
 ): string {
-  const existingBody = currentTitle?.trim().match(BRACKET_TITLE_RE)?.[2]?.trim();
-  let topic = cleanedPrompt || existingBody || '会话整理';
+  let topic = preferredSummary || cleanedPrompt || '会话整理';
   const rawProj = (rawProjectName ?? '').trim();
   if (rawProj && rawProj.length > 4) {
     topic = topic.replace(new RegExp(escapeRegExp(rawProj), 'gi'), ' ').replace(/\s+/g, ' ').trim();
   }
-  if (action && topic.startsWith(action)) {
-    topic = topic.slice(action.length).replace(/^[\s:：,，]+/, '');
-  }
-
-  const base = topic || cleanedPrompt || existingBody || '会话整理';
-  const firstTicket = entities.find((e) => isValidTicketEntity(e));
-  if (firstTicket) {
-    if (base.includes(firstTicket) && visualWidth(base) <= maxTopicWidth) {
-      return base;
-    }
-    const ticketCost = visualWidth(firstTicket) + 1;
-    if (maxTopicWidth >= ticketCost + 3) {
-      const cleanedBase = base.includes(firstTicket)
-        ? base.replace(new RegExp(escapeRegExp(firstTicket), 'g'), ' ').replace(/\s+/g, ' ').trim()
-        : base;
-      if (!cleanedBase) return truncateVisualWidth(firstTicket, maxTopicWidth);
-      const prefixTopic = truncateVisualWidth(cleanedBase, maxTopicWidth - ticketCost);
-      return `${prefixTopic} ${firstTicket}`;
-    }
-  }
-
-  return truncateVisualWidth(base, maxTopicWidth);
+  if (!topic) topic = preferredSummary || cleanedPrompt || '会话整理';
+  return truncateVisualWidth(topic, maxTopicWidth);
 }
 
 export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig): SynthesizeResult {
@@ -187,7 +193,10 @@ export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig
   const lowValue = isLowValuePrompt(cleanedPrompt, input.userTurnCount ?? 1);
   const current = (input.currentTitle ?? '').trim();
 
-  if ((rules.preserveExistingTag || rules.keepExistingBracketedPrefix) && isMeaningfulCustomBracketedTitle(current)) {
+  if (
+    (rules.preserveExistingTag || rules.keepExistingBracketedPrefix) &&
+    isMeaningfulCustomBracketedTitle(current)
+  ) {
     const match = current.match(BRACKET_TITLE_RE)!;
     return {
       title: current,
@@ -205,49 +214,36 @@ export function synthesizeTitle(input: SynthesizeInput, rules: RenameRulesConfig
   const { label, matchedRuleId, customBranchRegexes } = resolveProjectLabel(input, rules, cleanedPrompt);
   const branch = resolveEffectiveBranch(input.gitBranchHint, cleanedPrompt, customBranchRegexes);
 
-  const rawPrefix = rules.includeGitBranch && branch ? `${label} · ${branch}` : label;
-  const prefix = truncateVisualWidth(rawPrefix, rules.includeGitBranch ? 24 : 16);
-  const action = lowValue ? '' : detectActionVerb(cleanedPrompt);
-  const rawBase = cleanedPrompt || '会话整理';
-  const hasActionPrefix = Boolean(action && !/^(?:完成|继续|恢复)/.test(rawBase));
-  const actionVisualCost = hasActionPrefix ? visualWidth(action) + 1 : 0;
-  const plainBodyBudget = Math.max(12, 48 - (4 + visualWidth(prefix)));
-  const topicBudget = Math.max(10, plainBodyBudget - actionVisualCost);
-
-  const topic = lowValue && current
-    ? truncateVisualWidth(current, plainBodyBudget)
-    : deriveTopic(cleanedPrompt, action, input.entities ?? [], topicBudget, current, input.projectName);
-
-  const bodyWithAction = action && !topic.startsWith(action) && !/^(?:完成|继续|恢复)/.test(topic)
-    ? `${action} ${topic}`
-    : topic;
-  const primary = normalizeFinalTitle(`【${prefix}】${bodyWithAction}`, { maxVisualWidth: 48 });
-  const withoutAction = normalizeFinalTitle(
-    `【${prefix}】${truncateVisualWidth(topic, plainBodyBudget)}`,
-    { maxVisualWidth: 48 }
+  const allowBranch = Boolean(
+    rules.includeGitBranch &&
+    branch &&
+    visualWidth(`${label} · ${branch}`) <= 14
   );
+  const prefix = sanitizeBracketTag(allowBranch ? `${label} · ${branch}` : label) || 'General';
+  const bodyBudget = Math.max(10, 40 - (4 + visualWidth(prefix)));
 
-  const altPrefix = branch && !rules.includeGitBranch
-    ? truncateVisualWidth(`${label} · ${branch}`, 24)
-    : truncateVisualWidth(label, 16);
-  const altBudget = Math.max(12, 48 - (4 + visualWidth(altPrefix)));
-  const withBranch = normalizeFinalTitle(
-    branch && !rules.includeGitBranch
-      ? `【${altPrefix}】${truncateVisualWidth(topic, altBudget)}`
-      : `【${altPrefix}】${bodyWithAction}`,
-    { maxVisualWidth: 48 }
-  );
+  const currentUnbracketed = current && !current.includes('【') ? current : null;
+  const preferredSummary = isUsableSummaryText(input.remoteSummary)
+    ? cleanPromptText(input.remoteSummary)
+    : isUsableSummaryText(currentUnbracketed)
+      ? cleanPromptText(currentUnbracketed)
+      : null;
 
-  const candidates = Array.from(new Set([primary, withoutAction, withBranch])).slice(0, 3);
+  const topic = lowValue && !preferredSummary && current
+    ? truncateVisualWidth(current, bodyBudget)
+    : deriveTopic(preferredSummary, cleanedPrompt, bodyBudget, input.projectName);
+
+  const primary = normalizeFinalTitle(`【${prefix}】${topic}`, { maxVisualWidth: 40 });
+  const candidates = [primary];
 
   return {
     title: primary,
     candidates,
     prefix,
     branch,
-    action,
+    action: '',
     topic,
-    isLowValue: lowValue,
+    isLowValue: lowValue && !preferredSummary,
     preservedExisting: false,
     matchedRuleId,
   };

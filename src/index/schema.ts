@@ -31,6 +31,8 @@ export function initializeSchema(db: DatabaseSync): void {
     PRAGMA busy_timeout = 3000;
     PRAGMA foreign_keys = ON;
 
+    DROP TABLE IF EXISTS sessions_fts;
+
     CREATE TABLE IF NOT EXISTS sessions (
       conversation_id    TEXT PRIMARY KEY,
       project_id         TEXT,
@@ -38,8 +40,13 @@ export function initializeSchema(db: DatabaseSync): void {
       git_branch         TEXT,
       live_title         TEXT,
       last_auto_title    TEXT,
+      pending_auto_title TEXT,
+      remote_summary     TEXT,
       locked             INTEGER NOT NULL DEFAULT 0,
+      ephemeral          INTEGER NOT NULL DEFAULT 0,
       stage              INTEGER NOT NULL DEFAULT 0,
+      rev                INTEGER NOT NULL DEFAULT 0,
+      last_renamed_turn  INTEGER NOT NULL DEFAULT 0,
       pinned             INTEGER NOT NULL DEFAULT 0,
       starred            INTEGER NOT NULL DEFAULT 0,
       archived           INTEGER NOT NULL DEFAULT 0,
@@ -56,17 +63,16 @@ export function initializeSchema(db: DatabaseSync): void {
       updated_at         TEXT NOT NULL
     );
 
-    CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-      conversation_id UNINDEXED,
-      project_name,
-      git_branch,
-      live_title,
-      tags_text,
-      outcome_summary,
-      user_note,
-      touched_files_text,
-      entities_text,
-      first_prompt
+    CREATE TABLE IF NOT EXISTS learned_exemplars (
+      conversation_id TEXT PRIMARY KEY,
+      project_name    TEXT,
+      git_branch      TEXT,
+      tag             TEXT NOT NULL,
+      body            TEXT NOT NULL,
+      old_auto_title  TEXT,
+      cue_tokens_json TEXT NOT NULL DEFAULT '[]',
+      source          TEXT NOT NULL DEFAULT 'human_edit',
+      updated_at      TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -103,6 +109,11 @@ export function initializeSchema(db: DatabaseSync): void {
     ['sync_status', "TEXT NOT NULL DEFAULT 'synced'"],
     ['sync_error', 'TEXT'],
     ['user_turn_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['rev', 'INTEGER NOT NULL DEFAULT 0'],
+    ['last_renamed_turn', 'INTEGER NOT NULL DEFAULT 0'],
+    ['pending_auto_title', 'TEXT'],
+    ['remote_summary', 'TEXT'],
+    ['ephemeral', 'INTEGER NOT NULL DEFAULT 0'],
   ]);
 
   ensureColumns(db, 'snapshots', [

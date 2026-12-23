@@ -3,19 +3,27 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import esbuild from 'esbuild';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_TARGET = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'session-compass');
-const DIST_RUNTIME_DIRS = ['rules', 'extract', 'index', 'sync', 'ai', 'hooks', 'ui'];
+const DIST_RUNTIME_DIRS = ['rules', 'extract', 'index', 'sync', 'ai', 'hooks'];
 const STATIC_RUNTIME_FILES = [
-  'plugin.json', 'hooks.json', 'mcp_config.json', 'assets/logo.svg',
-  'config/rename_rules.default.json', 'schemas/stage2-refine.schema.json', 'scripts/apply-sync.mjs',
+  'plugin.json',
+  'hooks.json',
+  'assets/logo.svg',
+  'config/rename_rules.default.json',
+  'scripts/apply-sync.mjs',
+  'skills/session-compass/SKILL.md',
 ];
 const REQUIRED_RUNTIME_FILES = [
-  ...STATIC_RUNTIME_FILES, 'package.json', 'dist/mcp/server.js', 'dist/ui/app.html',
-  'dist/hooks/stop-handler.js', 'dist/index/store.js',
-  'dist/sync/conversation-client.js', 'dist/sync/sync-executor.js',
+  ...STATIC_RUNTIME_FILES,
+  'package.json',
+  'dist/hooks/stop-handler.js',
+  'dist/index/store.js',
+  'dist/rules/preference-learner.js',
+  'dist/ai/inline-prompt.js',
+  'dist/sync/conversation-client.js',
+  'dist/sync/sync-executor.js',
 ];
 
 function parseArgs(argv) {
@@ -56,7 +64,6 @@ function runBuild() {
   } else {
     runCommand(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:ts']);
   }
-  runCommand(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-ui.mjs')]);
 }
 
 function copyFileToStaging(relPath, stagingDir) {
@@ -67,17 +74,26 @@ function copyFileToStaging(relPath, stagingDir) {
   fs.copyFileSync(src, dst);
 }
 
-function copyDistDir(srcDir, dstDir, allowAppHtml) {
+function copyDistDir(srcDir, dstDir) {
   if (!fs.existsSync(srcDir)) throw new Error(`Missing compiled directory: ${path.relative(REPO_ROOT, srcDir)}`);
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
-    if (entry.isDirectory()) copyDistDir(src, dst, allowAppHtml);
-    else if (entry.isFile() && (entry.name.endsWith('.js') || (allowAppHtml && entry.name === 'app.html'))) {
-      fs.copyFileSync(src, dst);
-    }
+    if (entry.isDirectory()) copyDistDir(src, dst);
+    else if (entry.isFile() && entry.name.endsWith('.js')) fs.copyFileSync(src, dst);
   }
+}
+
+function computeDirBytes(dirPath) {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) total += computeDirBytes(full);
+    else if (entry.isFile()) total += fs.statSync(full).size;
+  }
+  return total;
 }
 
 function writeMinimalPackageJson(stagingDir) {
@@ -114,11 +130,8 @@ function syncDirectoryInPlace(srcDir, dstDir) {
   for (const entry of srcEntries) {
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
-    if (entry.isDirectory()) {
-      syncDirectoryInPlace(src, dst);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(src, dst);
-    }
+    if (entry.isDirectory()) syncDirectoryInPlace(src, dst);
+    else if (entry.isFile()) fs.copyFileSync(src, dst);
   }
 }
 
@@ -182,15 +195,12 @@ function assertValidTargetContents(targetDir) {
 }
 
 function buildSummary(mode, targetDir, manifest, validated) {
-  const mcpPath = path.join(targetDir, 'dist', 'mcp', 'server.js');
-  const uiPath = path.join(targetDir, 'dist', 'ui', 'app.html');
   return {
     ok: true,
     mode,
     target: targetDir,
     version: typeof manifest?.version === 'string' ? manifest.version : 'unknown',
-    mcpBundleBytes: fs.existsSync(mcpPath) ? fs.statSync(mcpPath).size : 0,
-    uiHtmlBytes: fs.existsSync(uiPath) ? fs.statSync(uiPath).size : 0,
+    runtimeBytes: mode === 'uninstall' ? 0 : computeDirBytes(targetDir),
     validated,
   };
 }
@@ -225,21 +235,8 @@ async function installPlugin(opts) {
     for (const relPath of STATIC_RUNTIME_FILES) copyFileToStaging(relPath, stagingDir);
     writeMinimalPackageJson(stagingDir);
     for (const dir of DIST_RUNTIME_DIRS) {
-      copyDistDir(path.join(REPO_ROOT, 'dist', dir), path.join(stagingDir, 'dist', dir), dir === 'ui');
+      copyDistDir(path.join(REPO_ROOT, 'dist', dir), path.join(stagingDir, 'dist', dir));
     }
-    await esbuild.build({
-      entryPoints: [path.join(REPO_ROOT, 'src', 'mcp', 'server.ts')],
-      bundle: true,
-      minify: true,
-      platform: 'node',
-      target: 'node22',
-      format: 'esm',
-      external: ['node:*'],
-      banner: {
-        js: "import { createRequire as __compassCreateRequire } from 'node:module'; const require = __compassCreateRequire(import.meta.url);",
-      },
-      outfile: path.join(stagingDir, 'dist', 'mcp', 'server.js'),
-    });
     const manifest = assertValidTargetContents(stagingDir);
     await atomicSwap(stagingDir, opts.targetDir);
     assertValidTargetContents(opts.targetDir);
@@ -251,8 +248,7 @@ async function installPlugin(opts) {
 }
 
 function formatHumanOutput(summary) {
-  const mcpKiB = (summary.mcpBundleBytes / 1024).toFixed(1);
-  const uiKiB = (summary.uiHtmlBytes / 1024).toFixed(1);
+  const sizeKiB = (summary.runtimeBytes / 1024).toFixed(1);
   const validateText = summary.validated
     ? '已通过 agy plugin validate --strict（0 告警）'
     : '未执行校验（可加 --validate 校验）';
@@ -260,7 +256,7 @@ function formatHumanOutput(summary) {
     return [
       `Antigravity Session Compass v${summary.version} 已卸载`,
       `移除目录: ${summary.target}`,
-      '数据保留: 会话索引 (index.db) 与私有规则 (rename_rules.json) 仍保留在宿主 ${PLUGIN_DATA} 数据目录（常见为 ~/.gemini/antigravity/plugin_data/session-compass，独立运行回退 ~/.gemini/plugin-data/session-compass），不会被删除。',
+      '数据保留: index.db 与 preferences.json 仍保留在宿主 ${PLUGIN_DATA} 数据目录（不会被删除）。',
       '提示: 机器解析输出请加 --json。',
     ].join('\n') + '\n';
   }
@@ -268,7 +264,7 @@ function formatHumanOutput(summary) {
     return [
       `Antigravity Session Compass v${summary.version} 校验正常`,
       `安装目录: ${summary.target}`,
-      `产物大小: MCP ${mcpKiB} KiB · UI ${uiKiB} KiB`,
+      `产物大小: ${sizeKiB} KiB（零依赖 · 无 UI · 无常驻 MCP）`,
       `校验状态: ${validateText}`,
       '提示: 机器解析输出请加 --json。',
     ].join('\n') + '\n';
@@ -276,12 +272,12 @@ function formatHumanOutput(summary) {
   return [
     `Antigravity Session Compass v${summary.version} 安装成功`,
     `安装目录: ${summary.target}`,
-    `产物大小: MCP ${mcpKiB} KiB · UI ${uiKiB} KiB`,
+    `产物大小: ${sizeKiB} KiB（零依赖 · 无 UI · 无常驻 MCP）`,
     `校验状态: ${validateText}`,
-    '数据保留: 会话索引 (index.db) 与私有规则 (rename_rules.json) 独立存放于宿主 ${PLUGIN_DATA}（常见为 ~/.gemini/antigravity/plugin_data/session-compass，独立运行回退 ~/.gemini/plugin-data/session-compass）；重装、升级或卸载均不会删除历史数据。',
-    '推荐权限白名单（复制至命令允许列表即可免弹窗静默写回）:',
+    '数据保留: index.db 与 preferences.json 独立存放于宿主 ${PLUGIN_DATA}；重装、升级或卸载均不会删除历史数据。',
+    '推荐权限白名单（复制至命令允许列表即可免弹窗静默改名）:',
     '  command(node *apply-sync.mjs*)',
-    '后续步骤: 在 Antigravity 客户端刷新 MCP 或打开左侧栏 / 侧栏的 Session Compass 即可使用（机器解析输出请加 --json）。',
+    '后续步骤: 无界面即开即用；如需回滚、修旧标题或固定前缀，在对话中直接提及即可触发 session-compass 技能（机器解析输出请加 --json）。',
   ].join('\n') + '\n';
 }
 

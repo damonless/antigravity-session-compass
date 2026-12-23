@@ -6,45 +6,42 @@
 
 ## 1. 三级测试金字塔
 
-| 层级 | 范围与运行方式 | 覆盖重点 | 目标耗时 |
-| :--- | :--- | :--- | :--- |
-| **L1 单元测试** | `node --test "test/rules/rules-engine.test.mjs" "test/extract/extractors.test.mjs" "test/index/store-fts.test.mjs" "test/tooling/commit-msg.test.mjs" "test/tooling/install-plugin.test.mjs"` | 防黏连/去 `docs/` 分支过滤、视觉宽度截断、伪单号与 CSS 色值过滤、`>2 MiB` 头尾双读、冷启动回填、FTS5 与 `<3` 字 CJK `LIKE`、15 份快照与幂等列迁移、Commit 校验、安装器输出与 `--json` 契约 | `< 2 s` |
-| **L2 集成测试** | `node --test "test/sync/apply-sync.test.mjs" "test/hooks/stop-hook.test.mjs" "test/mcp/mcp-server.test.mjs" "test/ai/stage2-refine.test.mjs"` | Mock `ConversationService` 闭环、三层人工锁、`skipped_stale_stage`、幂等 `--job`、组合 `--drain`/`--refresh-once`、反向快照、`PreInvocation(0)` 注入与被动 `Stop` `{}`、10 个 MCP 工具与重叠键合并、`agy -p` `gemini-4-hydrogen-low` Schema 校验与 Windows shim 解析 | `< 5 s` |
-| **L3 真机验收** | 安装至 `~/.gemini/config/plugins/session-compass/` 实测 | `agy plugin validate --strict`、实时 `RefreshMcpServers` + `compass_open` 调用、桌面 WebView `aux_pane`/`global` 视觉点击与明暗主题切换 | 人工 + 脚本 |
-
----
-
-## 2. `v1.1.0` 发布验证基线
-
-| 门禁项 | 状态 | 说明 |
+| 层级 | 测试文件 | 覆盖重点 |
 | :--- | :--- | :--- |
-| **自动化测试套件** | 通过（`53/53`） | 覆盖 9 个测试文件（`M5-1`~`M5-5` 含人类友好安装输出与 `--json` 契约），`0` 失败、`0` 跳过。 |
-| **单文件行数门禁** | 通过 | `34` 个生产源码/脚本/UI 文件（`src/` 19 + `scripts/` 6 + `ui/` 9），max `475 <= 600` 物理行。 |
-| **插件严格校验** | 通过 | `agy plugin validate --strict` 0 告警，无 `node_modules`，`dist/ui/app.html` `364.37 KiB`（`< 1 MiB`）。 |
-| **实时宿主冒烟** | 通过 | 已完成 `RefreshMcpServers` 与 `compass_open` 实时验证。 |
-| **桌面 WebView 视觉点检** | **待人工确认** | 需用户在 Antigravity 2.0 桌面端手动点击验收 `aux_pane`、`global` 四页与明暗主题切换。 |
+| **L1 单元测试** | `test/rules/rules-engine.test.mjs`、`test/rules/preference-learner.test.mjs`、`test/ai/inline-prompt.test.mjs`、`test/extract/extractors.test.mjs`、`test/index/store-fts.test.mjs`、`test/tooling/commit-msg.test.mjs` | 真实翻车回归（斜杠命令/分支铺垫/疑问句动词/缩写/前缀回声）、伪单号过滤、Bigram 相似度、5 道防毒门禁、词法同源分层路由、3 行 `[TitleSync]` 契约与冷却门控、Plan H1 提取、v1.1.0→v2.0.0 幂等迁移与 15 份快照。 |
+| **L2 集成测试** | `test/sync/apply-sync.test.mjs`、`test/hooks/stop-hook.test.mjs`、`test/tooling/install-plugin.test.mjs` | `annotations.title` 与 `state.summary` 列分离、手改上锁 + 范例收割、Bigram 防闪烁跳过、`SIDE_QUESTION` 404 熔断、`stop-fallback` 三级瀑布、`--cid --drain` 联跑、`--repair-legacy` 安全门禁、`--rollback last`、零依赖打包与 `agy plugin validate --strict`。 |
+| **L3 实盘验证** | 安装至 `~/.gemini/config/plugins/session-compass/` 实测 | 实时 `GetConversation` + `--repair-legacy --dry-run` / 执行与 `--status` 学习状态核验。 |
 
 ---
 
-## 3. `AC-01` ~ `AC-18` 可追溯验收矩阵
+## 2. `v2.0.0` 发布验证基线
 
-| AC | 阶段 | 自动 / 宿主验证手段 | `v1.1.0` 状态 |
-| :--- | :--- | :--- | :--- |
-| `AC-01` | M2 / W1 | `test/hooks/stop-hook.test.mjs` | 自动通过（`PreInvocation(0)` 注入 + `Stop` 恒 `{}`） |
-| `AC-02` | M3 / W2 | `test/ai/stage2-refine.test.mjs` + `stop-hook.test.mjs` | 自动通过（默认 `gemini-4-hydrogen-low` + `COMPASS_STAGE2_MODEL` 覆盖） |
-| `AC-03` | M1–W2 | `test/sync/apply-sync.test.mjs` + `stop-hook.test.mjs` | 自动通过（`auto-rename` 与 `batch-rename` 共享 3 层锁） |
-| `AC-04` | M2 / W1 | `test/hooks/stop-hook.test.mjs` | 自动通过（子代理 / `COMPASS_INTERNAL_REFINE=1` / 非 0 步静默） |
-| `AC-05` | M1 / W1 | `test/rules/rules-engine.test.mjs` | 自动通过（防中文黏连、去 `docs/`、拦截多段路径与后缀） |
-| `AC-06` | M1 / W2 | `test/rules/rules-engine.test.mjs` + `mcp-server.test.mjs` | 自动通过（修复多轮误判低值） |
-| `AC-07` | M1 / W2 | `test/rules/rules-engine.test.mjs` + `mcp-server.test.mjs` | 自动通过（冷启动自动迁移一次并隐藏已迁移按钮） |
-| `AC-08` | M4 / W2 | `test/mcp/mcp-server.test.mjs` + 实时 `compass_open` | 自动/冒烟通过；**桌面 WebView 视觉点检待人工确认** |
-| `AC-09` | M4 / W2 | `test/mcp/mcp-server.test.mjs` + 实时 `compass_open` | 自动/冒烟通过；**桌面 WebView 视觉点检待人工确认** |
-| `AC-10` | M4 / W2 | `test/mcp/mcp-server.test.mjs` | 自动通过（20 条真实会话零写盘预览） |
-| `AC-11` | M1 / W2 | `test/index/store-fts.test.mjs` + `apply-sync.test.mjs` | 自动通过（15 份快照、反向快照、清 Tags 与防回弹锁定） |
-| `AC-12` | M1 / W2 | `test/index/store-fts.test.mjs` + `mcp-server.test.mjs` | 自动通过（FTS5 + `<3` 字 CJK `LIKE` + `includeArchived` 修复） |
-| `AC-13` | M4 / W3 | `dist/ui/app.html`（`< 1 MiB`）+ 主题变量绑定 | 自动构建通过；**桌面 WebView 明暗切换点检待人工确认** |
-| `AC-14` | M4 / W2 | `test/mcp/mcp-server.test.mjs` | 自动通过（`saveLocalMeta` 保留 `updatedAt` 且即时落盘） |
-| `AC-15` | M1–W3 | 代码审计 + `test/sync/apply-sync.test.mjs` | 自动通过（零 `.pb`/`.pbtxt`/内部 DB 读写） |
-| `AC-16` | M0–W3 | `node scripts/check-line-limits.mjs` | 自动通过（`34` 文件 `<= 600` 行） |
-| `AC-17` | M5 / W3 | `agy plugin validate --strict` + `install-plugin.test.mjs` | 自动通过（0 告警） |
-| `AC-18` | M0–W3 | 仓库隐私关键词扫描 + `git log` 核验 | 自动通过（私有规则仅存 `${PLUGIN_DATA}`） |
+| 门禁项 | 结果 | 说明 |
+| :--- | :--- | :--- |
+| **TypeScript 编译** | 通过 | `npm.cmd run build` 退出码 `0`。 |
+| **单文件行数门禁** | 通过 | `21` 个生产文件（`src/` 16 + `scripts/` 5），max `472 <= 600` 物理行。 |
+| **自动化测试套件** | 通过（`41/41`） | 8 份测试文件，`0` 失败、`0` 跳过，耗时 `2.94 s`。 |
+| **插件严格校验** | 通过 | 零 `node_modules`、零 UI/MCP，产物 `140,600 B`（`137.3 KiB`，较 `v1.1.0` `1,091.9 KiB` 减重 **87.4%**），`agy plugin validate --strict` 0 告警。 |
+| **实盘 `--repair-legacy`** | 通过 | `--dry-run` 准确放过 `16ddc743`（已至 Stage 2 干净标题）与全部 12+ 笔用户手改会话，**0 误覆盖**；实盘运行后自动将手改会话锁定并收割入 `learned_exemplars`，关闭遗留 `includeGitBranch: true`。 |
+
+---
+
+## 3. `AC-01` ~ `AC-15` 可追溯验收矩阵
+
+| AC | 验证手段 | `v2.0.0` 状态 |
+| :--- | :--- | :--- |
+| `AC-01` | `install-plugin.test.mjs` + `agy plugin validate --strict` | 通过（`137.3 KiB`，0 依赖、0 告警） |
+| `AC-02` | `inline-prompt.test.mjs` + `stop-hook.test.mjs` + `install-plugin.test.mjs` | 通过（3 行契约，`Stop` 恒 `{}`） |
+| `AC-03` | `inline-prompt.test.mjs` + `stop-hook.test.mjs` + `apply-sync.test.mjs` | 通过（Turn 2 零冷却、Bigram `>0.75` 跳过） |
+| `AC-04` | `apply-sync.test.mjs` + 实盘 `--repair-legacy` | 通过（列分离，0 误锁与 0 误覆盖） |
+| `AC-05` | `preference-learner.test.mjs` + `store-fts.test.mjs` + `apply-sync.test.mjs` | 通过（冷启动收割 + 手改即时入库） |
+| `AC-06` | `preference-learner.test.mjs` | 通过（`PCOS` 锁定、`Inverter(archive)` 动态路由） |
+| `AC-07` | `preference-learner.test.mjs` + `apply-sync.test.mjs` | 通过（`--set-alias` 最高优先级） |
+| `AC-08` | `rules-engine.test.mjs` | 通过（全翻车样本回归覆盖） |
+| `AC-09` | `rules-engine.test.mjs` + `extractors.test.mjs` | 通过（拦截行号/封装/文档号） |
+| `AC-10` | `stop-hook.test.mjs` + `apply-sync.test.mjs` | 通过（兼容 `TERMINAL_STEP_TYPE` 与三级瀑布） |
+| `AC-11` | `apply-sync.test.mjs` | 通过（404 静默熔断 `failed=0`） |
+| `AC-12` | `apply-sync.test.mjs` + 实盘演练 | 通过（仅修未手改旧态/烂标题，建快照） |
+| `AC-13` | `store-fts.test.mjs` + `apply-sync.test.mjs` | 通过（15 份快照 + 反向快照 + 防回弹锁） |
+| `AC-14` | `node scripts/check-line-limits.mjs` | 通过（21 文件 max `472 <= 600`） |
+| `AC-15` | 代码审计 + 隐私边界检查 | 通过（零 `.pb`/内部 DB 读写，数据仅存 `${PLUGIN_DATA}`） |

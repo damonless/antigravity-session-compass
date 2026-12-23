@@ -6,53 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CompassStore } from '../../dist/index/store.js';
 
-test('AC-12: searches across files, branch, ticket, outcome, and short CJK tokens', () => {
-  const store = new CompassStore(':memory:');
-  try {
-    store.upsertSession({
-      conversationId: 'cid-1',
-      projectId: 'p1',
-      projectName: 'payments-api',
-      gitBranch: 'feat/refund-idempotency',
-      liveTitle: '【payments-api · feat/refund-idempotency】修复 回调超时',
-      tags: ['refund', 'timeout'],
-      touchedFiles: ['src/refund/callback.ts', 'test/refund.test.mjs'],
-      entities: ['PROJ-142'],
-      outcomeSummary: '增加幂等键校验并缩短锁超时至 3 秒',
-      firstPrompt: '帮我看下退款回调超时',
-      updatedAt: '2026-12-16T01:00:00Z',
-    });
-    store.upsertSession({
-      conversationId: 'cid-2',
-      projectId: 'p2',
-      projectName: 'web-app',
-      gitBranch: 'fix/css-grid',
-      liveTitle: '【web-app】修复 侧栏宽度抖动',
-      archived: true,
-      touchedFiles: ['ui/styles.css'],
-      outcomeSummary: '固定网格最小宽度',
-      updatedAt: '2026-12-16T02:00:00Z',
-    });
-
-    const hits1 = store.searchSessions('callback.ts PROJ-142');
-    assert.equal(hits1.length, 1);
-    assert.equal(hits1[0]?.conversationId, 'cid-1');
-
-    const hits2 = store.searchSessions('幂等');
-    assert.equal(hits2.length, 1);
-    assert.equal(hits2[0]?.conversationId, 'cid-1');
-
-    const hits3 = store.searchSessions('src/refund/callback.ts "幂等" -oops');
-    assert.ok(Array.isArray(hits3));
-
-    assert.equal(store.searchSessions('styles.css').length, 0);
-    assert.equal(store.searchSessions('styles.css', { includeArchived: true }).length, 1);
-  } finally {
-    store.close();
-  }
-});
-
-test('AC-11: caps snapshot history at 15 batches and preserves extended snapshot fields', () => {
+test('caps snapshot history at 15 batches and tracks pending jobs', () => {
   const store = new CompassStore(':memory:');
   try {
     for (let i = 1; i <= 18; i += 1) {
@@ -66,7 +20,7 @@ test('AC-11: caps snapshot history at 15 batches and preserves extended snapshot
           prevLocked: i % 2 === 0,
           prevStage: i % 3,
           prevLastAutoTitle: `auto-${i}`,
-          sourceKind: i === 18 ? 'batch-rename' : 'auto-rename',
+          sourceKind: i === 18 ? 'legacy-repair' : 'auto-rename',
           createdAt: ts,
         },
       ]);
@@ -75,28 +29,21 @@ test('AC-11: caps snapshot history at 15 batches and preserves extended snapshot
     const batches = store.listSnapshots();
     assert.equal(batches.length, 15);
     assert.equal(batches[0]?.snapshotId, 'snap-18');
-    assert.equal(batches[0]?.sourceKind, 'batch-rename');
+    assert.equal(batches[0]?.sourceKind, 'legacy-repair');
     assert.equal(batches[14]?.snapshotId, 'snap-04');
 
-    const entries = store.getSnapshotEntries('snap-18');
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0]?.prevLocked, true);
-    assert.equal(entries[0]?.prevStage, 0);
-    assert.equal(entries[0]?.prevLastAutoTitle, 'auto-18');
-    assert.equal(entries[0]?.sourceKind, 'batch-rename');
-
-    store.enqueueJob('job-1', { kind: 'auto-rename', items: [] });
-    assert.equal(store.listPendingJobs().length, 1);
-    store.markJobStatus('job-1', 'done', { updated: 1 });
-    assert.equal(store.listPendingJobs().length, 0);
-    assert.equal(store.getJob('job-1')?.status, 'done');
+    store.enqueueJob('job-1', { kind: 'stop-fallback', items: [{ conversationId: 'cid-1' }] });
+    store.enqueueJob('job-2', { kind: 'auto-rename', items: [{ conversationId: 'cid-1' }] });
+    assert.equal(store.supersedePendingJobsForConversation('cid-1', ['stop-fallback']), 1);
+    assert.equal(store.getJob('job-1')?.status, 'cancelled');
+    assert.equal(store.getJob('job-2')?.status, 'pending');
   } finally {
     store.close();
   }
 });
 
-test('migrates legacy pre-Wave1 SQLite schema without losing existing rows', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-legacy-db-'));
+test('migrates v1.1.0 SQLite schema idempotently: drops sessions_fts, copies stage->rev, and harvests exemplars', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-v2-db-'));
   const dbPath = path.join(tmpDir, 'index.db');
   try {
     const legacyDb = new DatabaseSync(dbPath);
@@ -120,8 +67,12 @@ test('migrates legacy pre-Wave1 SQLite schema without losing existing rows', () 
         user_note TEXT,
         touched_files_json TEXT NOT NULL DEFAULT '[]',
         entities_json TEXT NOT NULL DEFAULT '[]',
+        sync_status TEXT NOT NULL DEFAULT 'synced',
+        sync_error TEXT,
+        user_turn_count INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+      CREATE VIRTUAL TABLE sessions_fts USING fts5(conversation_id UNINDEXED, live_title);
       CREATE TABLE snapshots (
         snapshot_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
@@ -131,101 +82,34 @@ test('migrates legacy pre-Wave1 SQLite schema without losing existing rows', () 
         created_at TEXT NOT NULL,
         PRIMARY KEY (snapshot_id, conversation_id)
       );
-      INSERT INTO sessions (conversation_id, live_title, updated_at)
-      VALUES ('legacy-1', '【Old】旧会话', '2026-12-01T00:00:00Z');
-      INSERT INTO snapshots (snapshot_id, conversation_id, prev_title, new_title, prev_tags_json, created_at)
-      VALUES ('snap-legacy', 'legacy-1', 'Old', '【Old】旧会话', '[]', '2026-12-01T00:00:00Z');
+      INSERT INTO sessions (conversation_id, project_name, live_title, last_auto_title, locked, stage, first_prompt, updated_at) VALUES
+        ('manual-1', 'Personal Cognitive OS', '【PCOS】推广计划', NULL, 1, 0, '我想发布到github', '2026-12-20T00:00:00Z'),
+        ('manual-2', '3KU', '【3KU】Boost 充电电流振荡', '【3KU】Dev分支。充电问题…', 1, 1, 'PV给电池充电空载电流掉落', '2026-12-21T00:00:00Z'),
+        ('auto-bad', '3KU', '【3KU】/ceo-team-orchestrator 请查看@你的会话了…', '【3KU】/ceo-team-orchestrator 请查看@你的会话了…', 0, 1, '/ceo-team-orchestrator 请查看', '2026-12-22T00:00:00Z'),
+        ('auto-good', '3KU', '【3KU】回退节能模式改动并拆提交J版延时', '【3KU】回退节能模式改动并拆提交J版延时', 0, 2, 'commitDev工作区修改', '2026-12-22T01:00:00Z');
     `);
     legacyDb.close();
 
     const store = new CompassStore(dbPath);
     try {
-      const legacy = store.getSession('legacy-1');
-      assert.ok(legacy);
-      assert.equal(legacy.liveTitle, '【Old】旧会话');
-      assert.equal(legacy.syncStatus, 'synced');
-      assert.equal(legacy.syncError, null);
-      assert.equal(legacy.userTurnCount, 0);
+      assert.equal(store.getSession('auto-bad')?.rev, 1);
+      assert.equal(store.getSession('auto-good')?.rev, 2);
+      assert.equal(store.getSession('manual-1')?.ephemeral, false);
 
-      const updated = store.upsertSession(
-        { conversationId: 'legacy-1', syncStatus: 'failed', syncError: 'timeout', userTurnCount: 4 },
-        { touchUpdatedAt: false }
-      );
-      assert.equal(updated.updatedAt, '2026-12-01T00:00:00Z');
-      assert.equal(updated.syncStatus, 'failed');
-      assert.equal(updated.syncError, 'timeout');
-      assert.equal(updated.userTurnCount, 4);
-
-      const snapEntries = store.getSnapshotEntries('snap-legacy');
-      assert.equal(snapEntries[0]?.prevLocked, false);
-      assert.equal(snapEntries[0]?.prevStage, 0);
-      assert.equal(snapEntries[0]?.prevLastAutoTitle, null);
-      assert.equal(snapEntries[0]?.sourceKind, null);
+      const exemplars = store.listExemplars();
+      assert.equal(exemplars.length, 2);
+      assert.ok(exemplars.some((e) => e.tag === 'PCOS' && e.body === '推广计划' && e.source === 'bootstrap'));
+      assert.ok(exemplars.some((e) => e.tag === '3KU' && e.body === 'Boost 充电电流振荡'));
     } finally {
       store.close();
     }
+
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    const tables = verifyDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
+    verifyDb.close();
+    assert.equal(tables.includes('sessions_fts'), false);
+    assert.equal(tables.includes('learned_exemplars'), true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('supports sync_meta, touchUpdatedAt:false, supersede, retryJob, and cancelJob transitions', () => {
-  const store = new CompassStore(':memory:');
-  try {
-    assert.equal(store.getSyncMeta('bootstrapped_at'), null);
-    store.setSyncMeta('bootstrapped_at', '2026-12-18T00:00:00Z');
-    assert.equal(store.getSyncMeta('bootstrapped_at'), '2026-12-18T00:00:00Z');
-    store.setSyncMeta('bootstrapped_at', '2026-12-18T01:00:00Z');
-    assert.equal(store.getSyncMeta('bootstrapped_at'), '2026-12-18T01:00:00Z');
-
-    store.upsertSession({
-      conversationId: 'cid-a',
-      liveTitle: 'Initial',
-      syncStatus: 'pending',
-      updatedAt: '2026-12-10T10:00:00Z',
-    });
-    const untouched = store.upsertSession(
-      { conversationId: 'cid-a', syncStatus: 'failed', syncError: 'HTTP 503' },
-      { touchUpdatedAt: false }
-    );
-    assert.equal(untouched.updatedAt, '2026-12-10T10:00:00Z');
-
-    // Supersede single-item pending jobs by conversationId and kinds
-    store.enqueueJob('j-auto', { kind: 'auto-rename', items: [{ conversationId: 'cid-a' }] });
-    store.enqueueJob('j-manual', { kind: 'manual-update', items: [{ conversationId: 'cid-a' }] });
-    store.enqueueJob('j-batch', { kind: 'auto-rename', items: [{ conversationId: 'cid-a' }, { conversationId: 'cid-b' }] });
-
-    const superseded = store.supersedePendingJobsForConversation('cid-a', ['auto-rename']);
-    assert.equal(superseded, 1);
-    assert.equal(store.getJob('j-auto')?.status, 'cancelled');
-    assert.deepEqual(store.getJob('j-auto')?.summary, { superseded: true });
-    assert.equal(store.getJob('j-manual')?.status, 'pending');
-    assert.equal(store.getJob('j-batch')?.status, 'pending');
-
-    // Fail and retry job
-    store.markJobStatus('j-manual', 'failed', { error: 'RPC down' });
-    assert.equal(store.listFailedJobs().length, 1);
-    assert.equal(store.retryJob('j-auto'), false);
-    assert.equal(store.retryJob('j-manual'), true);
-    assert.equal(store.getJob('j-manual')?.status, 'pending');
-    assert.equal(store.getJob('j-manual')?.summary, null);
-    assert.equal(store.getSession('cid-a')?.syncStatus, 'pending');
-    assert.equal(store.getSession('cid-a')?.syncError, null);
-    assert.equal(store.getSession('cid-a')?.updatedAt, '2026-12-10T10:00:00Z');
-
-    // Cancel j-manual while j-batch (pending) still targets cid-a -> remains pending
-    assert.equal(store.cancelJob('j-manual'), true);
-    assert.equal(store.getJob('j-manual')?.status, 'cancelled');
-    assert.equal(store.getSession('cid-a')?.syncStatus, 'pending');
-
-    // Cancel j-batch -> no remaining active jobs for cid-a -> becomes synced; cid-b did not exist -> not created
-    assert.equal(store.cancelJob('j-batch'), true);
-    assert.equal(store.getSession('cid-a')?.syncStatus, 'synced');
-    assert.equal(store.getSession('cid-a')?.syncError, null);
-    assert.equal(store.getSession('cid-a')?.updatedAt, '2026-12-10T10:00:00Z');
-    assert.equal(store.getSession('cid-b'), null);
-    assert.equal(store.cancelJob('j-batch'), false);
-  } finally {
-    store.close();
   }
 });

@@ -1,6 +1,6 @@
 # ADR-0001 — 采用 Case B 合规写回与两阶段自动命名架构
 
-- **状态**：Accepted
+- **状态**：Partially Superseded by [ADR-0002](ADR-0002-zero-ui-continuous-naming-and-implicit-preference-learning.md)（`[case-b-compliant-writeback]` 与 `[implicit-human-lock]` 保留生效；两阶段规则立牌被 v2.0.0 连续语义演进替代）
 - **日期**：2026-12-16
 - **决策锚点**：`[case-b-compliant-writeback]`、`[dual-stage-auto-naming]`、`[implicit-human-lock]`
 

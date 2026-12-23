@@ -8,8 +8,13 @@ export interface SessionRecord {
   gitBranch: string | null;
   liveTitle: string | null;
   lastAutoTitle: string | null;
+  pendingAutoTitle: string | null;
+  remoteSummary: string | null;
   locked: boolean;
+  ephemeral: boolean;
   stage: number;
+  rev: number;
+  lastRenamedTurn: number;
   pinned: boolean;
   starred: boolean;
   archived: boolean;
@@ -24,10 +29,6 @@ export interface SessionRecord {
   syncError: string | null;
   userTurnCount: number;
   updatedAt: string;
-}
-
-export interface SessionSearchResult extends SessionRecord {
-  snippet: string;
 }
 
 export interface SnapshotEntry {

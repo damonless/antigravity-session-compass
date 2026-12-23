@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const MAX_LINES = 600;
-const TARGET_DIRS = ['src', 'scripts', 'ui'];
+const TARGET_DIRS = ['src', 'scripts'];
 const ALLOWED_EXTS = new Set(['.mjs', '.js', '.ts', '.tsx', '.css', '.html']);
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'build', '.git']);
 

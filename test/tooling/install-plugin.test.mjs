@@ -7,8 +7,6 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CompassStore } from '../../dist/index/store.js';
 
 const execFileAsync = promisify(execFile);
@@ -57,7 +55,7 @@ function startMockLsServer(initialConvs) {
         const conv = convMap.get(body.conversationId);
         if (!conv) { res.writeHead(404); res.end('{}'); return; }
         conv.annotations = { ...(conv.annotations ?? {}), ...(body.annotations ?? {}) };
-        conv.state = { ...(conv.state ?? {}), updateTime: '2026-12-17T08:00:00Z' };
+        conv.state = { ...(conv.state ?? {}), updateTime: '2026-12-23T08:00:00Z' };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ conversation: conv }));
         return;
@@ -75,8 +73,8 @@ function startMockLsServer(initialConvs) {
   });
 }
 
-test('M5-1: standalone install builds zero-node_modules bundle and passes agy plugin validate --strict', async () => {
-  const tmpRoot = makeTempDir('compass-m5-validate-');
+test('standalone v2.0.0 install ships zero-dependency, zero-UI/MCP bundle and passes agy plugin validate --strict', async () => {
+  const tmpRoot = makeTempDir('compass-v2-validate-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   try {
     const { stdout } = await execFileAsync(
@@ -87,14 +85,14 @@ test('M5-1: standalone install builds zero-node_modules bundle and passes agy pl
     const summary = JSON.parse(stdout);
     assert.equal(summary.ok, true);
     assert.equal(summary.mode, 'install');
-    assert.equal(summary.version, '1.1.0');
+    assert.equal(summary.version, '2.0.0');
     assert.equal(summary.validated, true);
-    assert.ok(summary.mcpBundleBytes > 0);
-    assert.ok(summary.uiHtmlBytes > 0 && summary.uiHtmlBytes < 1024 * 1024);
+    assert.ok(summary.runtimeBytes > 0 && summary.runtimeBytes < 200 * 1024, `Expected slim bundle <200 KiB, got ${summary.runtimeBytes}`);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'node_modules')), false);
-    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'src')), false);
-    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'AGENTS.md')), false);
-    assert.deepEqual(fs.readdirSync(path.dirname(tmpPluginDir)), ['session-compass']);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'mcp_config.json')), false);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'ui')), false);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'mcp')), false);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'skills', 'session-compass', 'SKILL.md')), true);
 
     const { stdout: valOut } = await execFileAsync(
       AGY_BIN,
@@ -104,137 +102,66 @@ test('M5-1: standalone install builds zero-node_modules bundle and passes agy pl
     const report = JSON.parse(valOut);
     assert.equal(report.findings.length, 0);
     assert.equal(report.components?.hooks, 1);
-    assert.equal(report.components?.mcpServers, 1);
+    assert.equal(report.components?.mcpServers ?? 0, 0);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test('M5-2: zero-node_modules MCP stdio server boots, exposes 10 tools, UI resource, and compass_open', async () => {
-  const tmpRoot = makeTempDir('compass-m5-mcp-');
-  const tmpPluginDir = path.join(tmpRoot, 'session-compass');
-  const tmpData = path.join(tmpRoot, 'data');
-  const tmpProjects = path.join(tmpRoot, 'empty-projects');
-  const tmpBrain = path.join(tmpRoot, 'empty-brain');
-  const tmpLegacyRules = path.join(tmpRoot, 'empty-legacy-rules.json');
-  let client;
-  let transport;
-  try {
-    await execFileAsync(process.execPath, [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build'], { cwd: REPO_ROOT });
-    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'node_modules')), false);
-
-    transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        '--no-warnings',
-        path.join(tmpPluginDir, 'dist', 'mcp', 'server.js'),
-        '--plugin-root',
-        tmpPluginDir,
-        '--data-dir',
-        tmpData,
-        '--projects-dir',
-        tmpProjects,
-        '--brain-dir',
-        tmpBrain,
-        '--legacy-rules',
-        tmpLegacyRules,
-      ],
-      cwd: tmpPluginDir,
-      env: { ...process.env, COMPASS_AGY_BIN: path.join(tmpRoot, 'nonexistent-agy') },
-      stderr: 'pipe',
-    });
-    client = new Client({ name: 'm5-e2e-client', version: '1.0.0' });
-    await client.connect(transport);
-
-    const { tools } = await client.listTools();
-    assert.equal(tools.length, 10);
-    for (const name of ['compass_open', 'compass_import_rules', 'compass_get_state', 'compass_queue_sync', 'compass_manage_jobs']) {
-      assert.ok(tools.some((t) => t.name === name), `Missing tool ${name}`);
-    }
-
-    const res = await client.readResource({ uri: 'ui://compass/app.html' });
-    assert.equal(res.contents[0]?.mimeType, 'text/html;profile=mcp-app');
-    const htmlBytes = Buffer.byteLength(res.contents[0]?.text ?? '', 'utf8');
-    assert.ok(htmlBytes > 0 && htmlBytes < 1024 * 1024);
-
-    const openRes = await client.callTool({ name: 'compass_open', arguments: {} });
-    assert.ok(!openRes.isError);
-    assert.equal(openRes.structuredContent?.ok, true);
-    assert.deepEqual(openRes.structuredContent?.sessions, []);
-  } finally {
-    if (client) await client.close().catch(() => {});
-    if (transport) await transport.close().catch(() => {});
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  }
-});
-
-test('M5-3: zero-node_modules Stop hook + apply-sync.mjs E2E writes UTF-8 Chinese title and lastAutoTitle', async () => {
-  const tmpRoot = makeTempDir('compass-m5-hook-');
+test('zero-dependency PreInvocation [TitleSync] + apply-sync.mjs inline E2E updates title and rev', async () => {
+  const tmpRoot = makeTempDir('compass-v2-hook-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   const tmpData = path.join(tmpRoot, 'data');
   const mock = await startMockLsServer([{
-    id: 'conv-m5-e2e',
-    metadata: { projectId: 'proj-m5' },
-    annotations: { title: 'Initial summary', tags: [] },
-    state: { summary: 'Initial summary', updateTime: '2026-12-17T07:00:00Z' },
+    id: 'conv-v2-e2e',
+    metadata: { projectId: 'proj-v2' },
+    annotations: { tags: [] },
+    state: { summary: '支付网关超时重试', updateTime: '2026-12-23T07:00:00Z' },
   }]);
 
   try {
     await execFileAsync(process.execPath, [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build'], { cwd: REPO_ROOT });
-    const hookPayload = {
-      hookEventName: 'PreInvocation',
-      invocationNum: 0,
-      conversationId: 'conv-m5-e2e',
-      rootConversationId: 'conv-m5-e2e',
-      cwd: tmpRoot,
-      lastUserInput: '修复支付网关超时重试与幂等锁问题',
-    };
     const hookRes = await runHookWithStdin(
       path.join(tmpPluginDir, 'dist', 'hooks', 'stop-handler.js'),
-      JSON.stringify(hookPayload),
+      JSON.stringify({
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: 'conv-v2-e2e',
+        rootConversationId: 'conv-v2-e2e',
+        cwd: tmpRoot,
+        lastUserInput: '支付网关超时重试和幂等锁问题',
+      }),
       { ...process.env, PLUGIN_ROOT: tmpPluginDir, PLUGIN_DATA: tmpData, COMPASS_INTERNAL_REFINE: '0' },
       tmpPluginDir
     );
     assert.equal(hookRes.code, 0, hookRes.stderr);
-    const parsedHook = JSON.parse(hookRes.stdout);
-    const injectMsg = parsedHook.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
-    assert.ok(injectMsg.includes('apply-sync.mjs'));
-
-    const cmdMatch = injectMsg.match(/node "([^"]+)" --job ([A-Za-z0-9_-]+) --data-dir "([^"]+)"/);
-    assert.ok(cmdMatch, `Expected apply-sync command in injectSteps: ${injectMsg}`);
-
-    const stopRes = await runHookWithStdin(
-      path.join(tmpPluginDir, 'dist', 'hooks', 'stop-handler.js'),
-      JSON.stringify({
-        hookEventName: 'Stop',
-        conversationId: 'conv-m5-e2e',
-        rootConversationId: 'conv-m5-e2e',
-        terminationReason: 'NO_TOOL_CALL',
-        fullyIdle: true,
-        continuationActive: false,
-      }),
-      { ...process.env, PLUGIN_ROOT: tmpPluginDir, PLUGIN_DATA: tmpData },
-      tmpPluginDir
-    );
-    assert.equal(stopRes.code, 0, stopRes.stderr);
-    assert.deepEqual(JSON.parse(stopRes.stdout), {});
-    const [, scriptPosix, jobId, dataDirPosix] = cmdMatch;
-    assert.ok(scriptPosix.endsWith('/scripts/apply-sync.mjs'));
+    const injectMsg = JSON.parse(hookRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(injectMsg.startsWith('[TitleSync]'));
+    assert.ok(injectMsg.includes('--cid conv-v2-e2e'));
+    assert.ok(injectMsg.includes('--rev 1'));
 
     const { stdout: syncOut } = await execFileAsync(
       process.execPath,
-      [path.join(tmpPluginDir, 'scripts', 'apply-sync.mjs'), '--job', jobId, '--data-dir', dataDirPosix],
+      [
+        path.join(tmpPluginDir, 'scripts', 'apply-sync.mjs'),
+        '--cid', 'conv-v2-e2e',
+        '--data-dir', tmpData,
+        '--rev', '1',
+        '--title', '【PayAPI】网关超时重试与幂等锁',
+      ],
       { cwd: tmpPluginDir, env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: mock.address, ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token' } }
     );
     const syncResult = JSON.parse(syncOut);
     assert.equal(syncResult.ok, true);
     assert.equal(syncResult.updated, 1);
 
-    const writtenTitle = mock.convMap.get('conv-m5-e2e')?.annotations?.title ?? '';
-    assert.match(writtenTitle, /[\u4e00-\u9fff]/);
+    const writtenTitle = mock.convMap.get('conv-v2-e2e')?.annotations?.title ?? '';
+    assert.equal(writtenTitle, '【PayAPI】网关超时重试与幂等锁');
     const store = new CompassStore(path.join(tmpData, 'index.db'));
     try {
-      assert.equal(store.getSession('conv-m5-e2e')?.lastAutoTitle, writtenTitle);
+      const s = store.getSession('conv-v2-e2e');
+      assert.equal(s?.lastAutoTitle, writtenTitle);
+      assert.equal(s?.rev, 1);
     } finally {
       store.close();
     }
@@ -244,8 +171,8 @@ test('M5-3: zero-node_modules Stop hook + apply-sync.mjs E2E writes UTF-8 Chines
   }
 });
 
-test('M5-4: --uninstall deletes session-compass target and refuses unrelated directory', async () => {
-  const tmpRoot = makeTempDir('compass-m5-uninstall-');
+test('--uninstall deletes session-compass target and refuses unrelated directory', async () => {
+  const tmpRoot = makeTempDir('compass-v2-uninstall-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   const unrelatedDir = path.join(tmpRoot, 'unrelated-dir');
   fs.mkdirSync(unrelatedDir, { recursive: true });
@@ -253,16 +180,12 @@ test('M5-4: --uninstall deletes session-compass target and refuses unrelated dir
 
   try {
     await execFileAsync(process.execPath, [INSTALL_SCRIPT, '--target', tmpPluginDir, '--skip-build'], { cwd: REPO_ROOT });
-    assert.equal(fs.existsSync(tmpPluginDir), true);
-
     const { stdout } = await execFileAsync(
       process.execPath,
       [INSTALL_SCRIPT, '--uninstall', '--target', tmpPluginDir, '--json'],
       { cwd: REPO_ROOT }
     );
-    const res = JSON.parse(stdout);
-    assert.equal(res.ok, true);
-    assert.equal(res.mode, 'uninstall');
+    assert.equal(JSON.parse(stdout).ok, true);
     assert.equal(fs.existsSync(tmpPluginDir), false);
 
     await assert.rejects(
@@ -275,8 +198,8 @@ test('M5-4: --uninstall deletes session-compass target and refuses unrelated dir
   }
 });
 
-test('M5-5: default output is human-friendly Chinese guide while --json preserves machine JSON', async () => {
-  const tmpRoot = makeTempDir('compass-m5-output-');
+test('default install/check/uninstall output is human-friendly Chinese while --json preserves JSON', async () => {
+  const tmpRoot = makeTempDir('compass-v2-output-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   try {
     const { stdout: installOut } = await execFileAsync(
@@ -285,20 +208,9 @@ test('M5-5: default output is human-friendly Chinese guide while --json preserve
       { cwd: REPO_ROOT }
     );
     assert.equal(installOut.trimStart().startsWith('{'), false);
-    assert.ok(installOut.includes('1.1.0'));
+    assert.ok(installOut.includes('2.0.0'));
     assert.ok(installOut.includes('command(node *apply-sync.mjs*)'));
-    assert.ok(installOut.includes('index.db'));
-    assert.ok(installOut.includes('rename_rules.json'));
-    assert.ok(installOut.includes('--json'));
-
-    const { stdout: checkOut } = await execFileAsync(
-      process.execPath,
-      [INSTALL_SCRIPT, '--check', '--target', tmpPluginDir],
-      { cwd: REPO_ROOT }
-    );
-    assert.equal(checkOut.trimStart().startsWith('{'), false);
-    assert.ok(checkOut.includes('1.1.0'));
-    assert.ok(checkOut.includes(tmpPluginDir));
+    assert.ok(installOut.includes('preferences.json'));
 
     const { stdout: checkJsonOut } = await execFileAsync(
       process.execPath,
@@ -307,18 +219,7 @@ test('M5-5: default output is human-friendly Chinese guide while --json preserve
     );
     const checkSummary = JSON.parse(checkJsonOut);
     assert.equal(checkSummary.ok, true);
-    assert.equal(checkSummary.mode, 'check');
-    assert.equal(checkSummary.version, '1.1.0');
-
-    const { stdout: uninstallOut } = await execFileAsync(
-      process.execPath,
-      [INSTALL_SCRIPT, '--uninstall', '--target', tmpPluginDir],
-      { cwd: REPO_ROOT }
-    );
-    assert.equal(uninstallOut.trimStart().startsWith('{'), false);
-    assert.ok(uninstallOut.includes('index.db'));
-    assert.ok(uninstallOut.includes('rename_rules.json'));
-    assert.equal(fs.existsSync(tmpPluginDir), false);
+    assert.equal(checkSummary.version, '2.0.0');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

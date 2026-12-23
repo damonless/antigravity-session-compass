@@ -1,218 +1,107 @@
 # 02 — 系统技术架构文档
 
-> **基线依据**：Antigravity `hub-2.40.1`（Windows）`GATE-0` 实盘探测 + `v1.1.0`（Wave 1–3）落地契约。`[置信度: HIGH (≥80%)]`
+> **基线依据**：Antigravity `hub-2.40.1`（Windows）`GATE-0` 实盘探测 + `v2.0.0` 去 UI 连续语义演进契约。`[置信度: HIGH (≥80%)]`
 
 ---
 
-## 1. 平台硬约束基线（`GATE-0` + Wave 1 实证）
+## 1. 平台硬约束基线
 
 | 探测面 | 实测事实 | 架构约束 |
 | :--- | :--- | :--- |
-| **`stdio` MCP Server** | 仅继承 `PLUGIN_ROOT`、`PLUGIN_DATA`；无 `ANTIGRAVITY_LS_ADDRESS` / `CSRF_TOKEN` | MCP Server 专注本地读盘、FTS5 检索、队列持久化与 `agy -p` 批量润色，不直连 LS。 |
-| **MCP `initialize` 能力** | 宿主声明 `io.modelcontextprotocol/ui` + `com.google.antigravity/ui`（`aux_pane`, `global`, `file`）；无 `sampling` | AI 精修走 `PreInvocation` 热上下文（Stage 2A）或 `agy -p`（Stage 2B）。 |
-| **`PreInvocation` vs `Stop`** | `Stop` 续步会导致主回复折叠进 `Worked for Xm >`；`PreInvocation(invocationNum=0)` 可通过 `injectSteps` 静默注入单行命令 | 自动改名与队列排空统一由 `PreInvocation(0)` 驱动；`Stop` 仅做只读信号索引并恒返回 `{}`。 |
-| **`run_command` 沙箱** | 拥有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` | 由确定性脚本 `scripts/apply-sync.mjs` 执行 `ConversationService` 读写。 |
-| **`agy.exe` 无头模式** | 支持 `agy -p --output-format json --json-schema <path> --disable-slash-commands --model <id>` | Stage 2B 默认模型 `gemini-4-hydrogen-low`（`COMPASS_STAGE2_MODEL` 覆盖），Windows 经 `resolveWindowsExecutable` 解析 `.exe`/`.cmd`/`.bat`。 |
+| **`hooks.json` 进程** | 仅继承 `ANTIGRAVITY_CONVERSATION_ID`、`PLUGIN_ROOT`、`PLUGIN_DATA`；无 LS 地址与 CSRF | Hook 只读写本地 SQLite 与注入 `[TitleSync]`，不直连 LS。 |
+| **`run_command` 沙箱** | 原生拥有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` | `scripts/apply-sync.mjs` 为唯一合规远端写回通道（禁落盘凭据）。 |
+| **折叠机制** | `Stop(continue)` 会将主回复折叠进 `Worked for Xm >` | 自动改名统一由 `PreInvocation(0)` 注入并在正文前执行；`Stop` 恒返 `{}`。 |
+| **PS 5.1 传参边界** | `node.exe` 会展开双引号 `$`、拆解嵌套引号，且 LLM 心算中文 Base64 易乱码 | 内联契约限定单引号 `--title '【前缀】正文'` 并禁用 `'"$\`;|&\`；CLI 贪婪拼回 `--title` 参数并入口硬清洗。 |
 
 ---
 
-## 2. Case B 无折叠总体架构
-
-```mermaid
-flowchart TB
-  subgraph Host["Antigravity 2.0 Host"]
-    UI_AUX["MCP App: aux_pane (Pin Tab)"]
-    UI_GLB["MCP App: global (Left Sidebar)"]
-    PRE["Hook: PreInvocation(invocationNum=0)"]
-    STOP["Hook: Stop (Passive Read-Only)"]
-    AGENT["Conversation Agent (run_command)"]
-    LS["Language Server: ConversationService"]
-  end
-
-  subgraph Plugin["antigravity-session-compass (v1.1.0)"]
-    MCP["MCP Server (stdio, 10 Tools)"]
-    SYNC["scripts/apply-sync.mjs"]
-    CORE["Core: rules / extract / index / ai"]
-    DATA["PLUGIN_DATA: index.db & rename_rules.json"]
-  end
-
-  UI_AUX <-->|"app-only tools"| MCP
-  UI_GLB <-->|"app-only tools"| MCP
-  UI_AUX -->|"app.sendMessage()"| AGENT
-  PRE -->|"Enqueue / check pending / injectSteps"| DATA
-  PRE -->|"Silent 1-line command"| AGENT
-  STOP -->|"Index signals, return {}"| DATA
-  AGENT -->|"node apply-sync.mjs --job/--drain"| SYNC
-  SYNC <-->|"Get/List/UpdateConversation"| LS
-  SYNC <-->|"Lock check / snapshot / refresh"| DATA
-  MCP <-->|"Read/Write rules, search FTS5"| DATA
-  CORE --- MCP
-  CORE --- PRE
-  CORE --- SYNC
-```
-
----
-
-## 3. 六大子系统职责
-
-| Scope | 目录 | 核心职责 |
-| :--- | :--- | :--- |
-| `rules` | `src/rules/` | `rules-loader.ts`（`DEFAULT_RULES.includeGitBranch = false`，`defaultFormat = '【{project}】{topic}'`）、`branch-guard.ts`（防黏连、去 `docs/` 前缀、过滤多段路径与文件后缀）、`title-normalizer.ts`（`normalizeFinalTitle`、字素安全 `truncateVisualWidth`、`isValidTicketEntity`）、`title-synthesizer.ts`（长仓名缩写、`/project-handoff` `核心目标：` 提取）。 |
-| `extract` | `src/extract/` | `transcript-extractor.ts`（`> 2 MiB` 头尾双段读取、过滤 CSS 十六进制色值 `#333` 并保留 `#42`）、`project-registry.ts`、`cold-bootstrap.ts`（空库从 `projectsDir` + `brainDir` 回填，独立回退 `~/.gemini/plugin-data/session-compass`）。 |
-| `index` | `src/index/` | `schema.ts`（`PRAGMA synchronous = NORMAL`、幂等 `ensureColumns`）、`store.ts`（会话缓存、FTS5、`<3` 字 CJK `LIKE` 降级、15 份快照、`pending_jobs`、`sync_meta`、`supersedePendingJobsForConversation`、`retryJob`/`cancelJob`）。 |
-| `sync` | `src/sync/` + `scripts/apply-sync.mjs` | 唯一允许写回远端注解的通道。`executeSyncJob` 执行 `skipped_stale_stage`、三层人工锁、写前快照与反向快照；`refreshConversationsCache` 支持 `nextPageToken` 分页并沿用人工锁检测。 |
-| `ai` | `src/ai/` + `schemas/` | `stage2-prompt.ts` 与 `agy-refiner.ts`（默认 `gemini-4-hydrogen-low`，支持 `COMPASS_STAGE2_MODEL` 覆盖；透传用户规则与中文约束；超时 `15s`、并发 `2`、Windows shim 解析与确定性降级）。 |
-| `hooks` / `mcp` / `ui` | `src/hooks/`, `src/mcp/`, `ui/` | `hooks.json` 挂载 `PreInvocation` + `Stop` 均指向 `dist/hooks/stop-handler.js`；MCP 暴露 10 个工具；前端拆分为 `main.ts`、`aux-view.ts`、`global-view.ts` 与 3 个独立标签页模块。 |
-
----
-
-## 4. 状态机与同步安全不变量
+## 2. 总体架构与连续演进状态机
 
 ```mermaid
 stateDiagram-v2
   [*] --> PreGate: "PreInvocation(invocationNum=0)"
-  PreGate --> Ignore: "Subagent / COMPASS_INTERNAL_REFINE=1 / invocationNum!=0"
-  PreGate --> DrainMaint: "locked or stage>=2 (only if UI jobs or bootstrap refresh)"
-  PreGate --> Stage1: "stage == 0 & non-low-value"
-  PreGate --> Stage2A: "stage == 1 & hasStage2Signal"
+  PreGate --> Silent: "子代理 / COMPASS_INTERNAL_REFINE=1"
+  PreGate --> DrainOnly: "locked=1 / ephemeral=1 / 冷却期 (仅在有 pending_jobs 时)"
+  PreGate --> Turn1Inject: "rev == 0 (非低值问候)"
+  PreGate --> EvolveInject: "rev == 1 (零冷却) 或 rev >= 2 (间隔 >= 2 轮或切题词)"
 
-  Stage1 --> EnqueueJob: "supersede stale pending auto-rename; keep local stage unchanged"
-  Stage2A --> EnqueueJob: "supersede stale pending auto-rename; pass --stage 2 hints"
-  EnqueueJob --> SilentInject: "injectSteps (optional --drain --refresh-once)"
-  DrainMaint --> SilentInject: "maintenance cmd (--drain / --refresh-only)"
+  Turn1Inject --> AgentTurn: "3 行 [TitleSync] (必改)"
+  EvolveInject --> AgentTurn: "3 行 [TitleSync] (默认勿调用)"
+  AgentTurn --> ApplySync: "末批工具并行 apply-sync.mjs --cid --rev --drain --title"
 
-  SilentInject --> LockCheck: "apply-sync.mjs executes GetConversation"
-  LockCheck --> SkipStale: "auto-rename item.stage < local.stage -> skipped_stale_stage"
-  LockCheck --> SkipLocked: "3-layer human lock -> markLocked (auto-rename & batch-rename)"
-  LockCheck --> WriteBack: "UpdateConversation + Snapshot + advance stage"
-  WriteBack --> [*]
+  ApplySync --> Ephemeral404: "HTTP 404 / SIDE_QUESTION -> ephemeral=1, exit 0"
+  ApplySync --> HarvestLock: "ann.title != lastAutoTitle -> locked=1 + learned_exemplars"
+  ApplySync --> NoOpGuard: "相同或同前缀 Bigram > 0.75 -> 0 RPC"
+  ApplySync --> UpdateRPC: "UpdateConversation + Snapshot + rev++"
+
+  AgentTurn --> PassiveStop: "Stop (恒返 {}, 兼容 TERMINAL_STEP_TYPE)"
+  PassiveStop --> StopFallback: "rev==0 未命名 -> 入队 pending_jobs (含 Plan H1)"
+  StopFallback --> ApplySync: "下次任意会话 --drain 三级瀑布补齐"
 ```
-
-### 核心安全不变量
-1. **`stage` 仅在写回成功后推进**：入队时保持原 `stage` 与 `lastAutoTitle`，防止命令被拒或中断后永久卡死。
-2. **过期任务自动淘汰**：新 `auto-rename` 入队时调用 `supersedePendingJobsForConversation` 取消旧挂起任务；执行端对 `item.stage < local.stage` 返回 `skipped_stale_stage`。
-3. **三层人工锁统一**：`auto-rename` 与 `batch-rename` 共享 ① `local.locked`、② `liveTitle !== local.lastAutoTitle`（自动置锁）、③ 无 `lastAutoTitle` 且开启 `preserveExistingTag` 时跳过已有 `【...】` 标题。
-4. **乐观写入与非重叠键合并**：`queueSync` 立即乐观更新本地 `sessions` 并置 `sync_status='pending'`；`coalescePendingManualUpdate` 合并并取代键重叠的 `manual-update` 任务，互不重叠的键（如 `starred` 与 `pinned`）保留为独立挂起任务。
-5. **维护排空全覆盖**：即使当前会话处于 `locked`、`stage >= 2` 或低值跳过状态，只要存在挂起 UI 任务或首次缓存刷新标记，`PreInvocation(0)` 仍注入静默维护命令。
-6. **反向快照与防回弹**：回滚 `rollback` 时记录反向快照并按需清空 Tags（`[]`）；回滚来源为 `auto-rename` / `batch-rename` 时自动置 `locked=true`，防止下一轮再次改回。
-7. **`saveLocalMeta` 保留排序**：局部写入结论、备注、锁定或 Tags 时传 `touchUpdatedAt: false`，不扰动会话时间排序。
-8. **幂等与容错 CLI**：`scripts/apply-sync.mjs` 对已 `done`/`cancelled` 的 `--job` 幂等返回成功（仍可组合 `--drain` / `--refresh-once`）。
-
-### `scripts/apply-sync.mjs` CLI 参数表
-
-| 参数 | 作用 |
-| :--- | :--- |
-| `--job <id>` | 执行指定任务；对 `done`/`cancelled` 幂等 |
-| `--drain` | 顺序排空全部 `pending` 任务（可与 `--job` 组合） |
-| `--refresh-only` | 仅拉取分页 `ListConversations` 刷新本地缓存 |
-| `--refresh-once` | 在 `--job` / `--drain` 后尽力执行一次缓存刷新 |
-| `--rollback <snapshotId>` | 按批次或配合 `--cid` 生成并执行反向快照回滚 |
-| `--cid <id>` | 单条内联写回或限制 `--rollback` 目标 |
-| `--title` / `--tags` / `--outcome` / `--stage` | 覆盖单条待写元数据（`--tags` 为逗号分隔） |
-| `--meta-b64 <base64>` / `--meta-file <path>` | 安全传入含引号或 `$` 的 UTF-8 JSON 覆盖字段 |
-| `--data-dir <dir>` | 指定数据目录（默认 `PLUGIN_DATA`，再回退 `~/.gemini/plugin-data/session-compass`） |
 
 ---
 
-## 5. 本地存储 Schema（`${PLUGIN_DATA}/index.db`）
+## 3. 子系统职责（21 个生产文件）
 
-独立运行回退目录：`~/.gemini/plugin-data/session-compass`（宿主 `${PLUGIN_DATA}` 常见为 `~/.gemini/antigravity/plugin_data/session-compass`）。建表前执行：
-
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 3000;
-PRAGMA foreign_keys = ON;
-```
-
-```sql
-CREATE TABLE IF NOT EXISTS sessions (
-  conversation_id    TEXT PRIMARY KEY,
-  project_id         TEXT,
-  project_name       TEXT,
-  git_branch         TEXT,
-  live_title         TEXT,
-  last_auto_title    TEXT,
-  locked             INTEGER NOT NULL DEFAULT 0,
-  stage              INTEGER NOT NULL DEFAULT 0,
-  pinned             INTEGER NOT NULL DEFAULT 0,
-  starred            INTEGER NOT NULL DEFAULT 0,
-  archived           INTEGER NOT NULL DEFAULT 0,
-  tags_json          TEXT NOT NULL DEFAULT '[]',
-  group_id           TEXT,
-  first_prompt       TEXT,
-  outcome_summary    TEXT,
-  user_note          TEXT,
-  touched_files_json TEXT NOT NULL DEFAULT '[]',
-  entities_json      TEXT NOT NULL DEFAULT '[]',
-  sync_status        TEXT NOT NULL DEFAULT 'synced', -- synced | pending | failed
-  sync_error         TEXT,
-  user_turn_count    INTEGER NOT NULL DEFAULT 0,
-  updated_at         TEXT NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-  conversation_id UNINDEXED,
-  project_name, git_branch, live_title, tags_text,
-  outcome_summary, user_note, touched_files_text, entities_text, first_prompt
-);
-
-CREATE TABLE IF NOT EXISTS snapshots (
-  snapshot_id          TEXT NOT NULL,
-  conversation_id      TEXT NOT NULL,
-  prev_title           TEXT,
-  new_title            TEXT,
-  prev_tags_json       TEXT,
-  prev_locked          INTEGER NOT NULL DEFAULT 0,
-  prev_stage           INTEGER NOT NULL DEFAULT 0,
-  prev_last_auto_title TEXT,
-  source_kind          TEXT,
-  created_at           TEXT NOT NULL,
-  PRIMARY KEY (snapshot_id, conversation_id)
-);
-
-CREATE TABLE IF NOT EXISTS pending_jobs (
-  job_id       TEXT PRIMARY KEY,
-  payload_json TEXT NOT NULL,
-  status       TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | cancelled
-  summary_json TEXT,
-  created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sync_meta (
-  key        TEXT PRIMARY KEY,
-  value      TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-```
-
-- **幂等列迁移**：`ensureColumns` 自动补齐旧库缺失的 `sessions`（`sync_status`、`sync_error`、`user_turn_count`）与 `snapshots`（`prev_locked`、`prev_stage`、`prev_last_auto_title`、`source_kind`）列。
-- **`sync_meta` 键清单**：`bootstrapped_at`、`needs_initial_refresh`、`initial_refresh_attempted`、`initial_refresh_done`、`last_refresh_at`、`legacy_rules_migrated_at`。
-
----
-
-## 6. MCP Server 工具契约（共 10 个）
-
-| 工具名 | 可见性 | 职责说明 |
+| Scope | 目录/文件 | 核心职责 |
 | :--- | :--- | :--- |
-| `compass_open` | `model`, `app` | 打开 `aux_pane` / `global` UI；新增 `view`（映射到 `initialView`：`aux_pane`/`global`/`search`/`batch`/`rules`/`snapshots`）及中文 Top-5 查询摘要。 |
-| `compass_get_state` | `app` | 获取会话、项目、规则、挂起/失败任务、15 份快照与迁移标志。 |
-| `compass_search_sessions` | `app` | FTS5 + `<3` 字 CJK `LIKE` 检索；修复未传筛选器时 `includeArchived` 默认语义。 |
-| `compass_save_local_meta` | `app` | 即时持久化 `outcomeSummary`/`userNote`/`locked`/`tags`（保留 `updatedAt`）。 |
-| `compass_queue_sync` | `app` | 入队 `manual-update`/`batch-rename`/`rollback`，执行乐观本地写入与重叠键合并。 |
-| `compass_manage_jobs` | `app` | 管理同步任务：`retry` / `cancel` / `retry_all` / `dismiss_failed`。 |
-| `compass_save_rules` | `app` | 校验并原子写盘 `rename_rules.json`。 |
-| `compass_import_rules` | `app` | 导入旧版 `companion-vault/rename_rules.json` 并标记 `legacy_rules_migrated_at`。 |
-| `compass_sandbox_preview` | `app` | 对最多 50 条（默认 20 条）真实会话零写盘试跑规则。 |
-| `compass_ai_polish_batch` | `app` | 最多 20 条会话调用 `agy -p`（`gemini-4-hydrogen-low`）精修，异常自动确定性降级。 |
+| `rules` | `src/rules/{branch-guard,rules-loader,title-normalizer,title-synthesizer,preference-learner,types}.ts` | 分支防误捕、命名归一化与 Bigram 相似度、Prompt 去噪与缩写、5 道防毒校验与词法同源双层前缀路由。 |
+| `extract` | `src/extract/{transcript-extractor,project-registry,cold-bootstrap}.ts` | 头尾双段读取 `transcript.jsonl`（含 `recentUserPrompts`）、计划书 `# H1` 提取、项目注册表解析与空库冷启动。 |
+| `index` | `src/index/{schema,store,types}.ts` | 幂等 v2.0.0 Schema 迁移（删 `sessions_fts`、`stage → rev`、收割 `learned_exemplars`）、15 份快照、待办队列。 |
+| `ai` | `src/ai/inline-prompt.ts` | `shouldInjectTitleSync` 门控与 3 行（`~85 tokens`）`[TitleSync]` 内联指令构建。 |
+| `hooks` | `src/hooks/stop-handler.ts` | 统一处理 `PreInvocation(0)` 与被动 `Stop`（含 `TERMINAL_STEP_TYPE` 放行与 `stop-fallback` 入队）。 |
+| `sync` | `src/sync/{conversation-client,sync-executor}.ts` + `scripts/apply-sync.mjs` | 唯一远端写回入口：列分离、404 熔断、相似度防抖、三级兜底、崩溃前 `pending_auto_title`、管理 CLI 子命令。 |
+| `plugin` | `plugin.json`、`hooks.json`、`skills/session-compass/SKILL.md` | 插件清单、钩子挂载与按需对话运维技能。 |
 
 ---
 
-## 7. 安全、安装与 Windows 边界
+## 4. 双层前缀路由与隐式偏好自学习
 
-1. **凭据隔离**：`ANTIGRAVITY_CSRF_TOKEN` 仅内存使用，严禁落盘或打印。
-2. **安装原子性与热升级**：`scripts/install-plugin.mjs` 在 `os.tmpdir()` 中暂存与备份，遇 Windows 文件占用/跨盘（`EBUSY`/`EPERM`/`EACCES`/`EXDEV`）自动回退原地热覆盖。
-3. **头字段区分**：`ConversationService` 使用 `Connect-Protocol-Version: 1` + `x-antigravity-csrf-token`；调试用 `RefreshMcpServers` 使用 `x-codeium-csrf-token`。
-4. **CSP 与并发**：`ui://compass/app.html` 单文件内联打包（`< 1 MiB`），前端 `inFlightCalls` 并发限流 `<= 2`。
-5. **中文入口发现**：`plugin.json` 提供中文 `description` 与 3 条 `suggestedPrompts`。
+1. **存储切分**：动态自学习样本 100% 写入 WAL `index.db` 的 `learned_exemplars` 表（杜绝 Windows 多窗口并发写 JSON 抢锁）；人类显式固定别名存于只读 `${PLUGIN_DATA}/preferences.json`（`workspaceTags` / `tagCues` / `ignoreTags`）。
+2. **三层优先级**：
+   - **Priority 1**：`preferences.json` 中 `workspaceTags` 显式固定；
+   - **Priority 2（Tier 1 专仓锁定）**：仅当 `纯度 >= 0.85 且 词法同源`（如 `Personal Cognitive OS ↔ PCOS`、`feishu-agy-copilot ↔ feishu`、`antigravity-session-compass ↔ ASC`、`3KU ↔ 3KU/3KU_BOOT`）或 `样本 >= 4 且 纯度 >= 0.90` 时锁定，防止专仓提及其他产品词被串仓劫持；
+   - **Priority 3（Tier 2 多产品/空仓动态路由）**：排除非同源的软件专仓标签，按 `分支词元(×3) + 文件目录(×2) + Prompt/实体(×1.5)` 及内置领域线索计分，向模型提供最多 4 个候选前缀与 Top-3 黄金范例。
+3. **5 道防毒门禁**（`validateExemplar`）：格式合法（无 `…`/`·`/`/` 与占位符）、正文不含斜杠命令/机械问句、非首句原话前缀复读（重合率 `<80%`）、非纯数字/噪声词。
+
+---
+
+## 5. SQLite Schema（`${PLUGIN_DATA}/index.db`）
+
+```sql
+-- 建表前：PRAGMA journal_mode = WAL; synchronous = NORMAL; busy_timeout = 3000;
+-- 迁移时自动 DROP TABLE IF EXISTS sessions_fts;
+
+sessions (
+  conversation_id PK, project_id, project_name, git_branch,
+  live_title, last_auto_title, pending_auto_title, remote_summary,
+  locked, ephemeral, stage, rev, last_renamed_turn,
+  pinned, starred, archived, tags_json, group_id,
+  first_prompt, outcome_summary, user_note, touched_files_json, entities_json,
+  sync_status, sync_error, user_turn_count, updated_at
+)
+
+learned_exemplars (
+  conversation_id PK, project_name, git_branch, tag, body,
+  old_auto_title, cue_tokens_json, source, updated_at
+)
+
+snapshots (snapshot_id, conversation_id, prev_title, new_title, prev_tags_json,
+           prev_locked, prev_stage, prev_last_auto_title, source_kind, created_at)
+pending_jobs (job_id PK, payload_json, status, summary_json, created_at, updated_at)
+sync_meta (key PK, value, updated_at) -- 含 v2_migrated_at
+```
+
+---
+
+## 6. `scripts/apply-sync.mjs` CLI 契约
+
+| 参数组合 | 需要 LS 凭据 | 说明 |
+| :--- | :--- | :--- |
+| `--status [--limit <n>]` | 否 | 输出统计、学到的工作区映射、Top 标签、最近范例与快照。 |
+| `--set-alias "<ws>=<tag>"` | 否 | 原子写入 `preferences.json` 的 `workspaceTags`。 |
+| `--cid <id> [--rev <n>] [--drain] --title '<t>'` | 是 | 取消本会话旧 fallback 后立即改名，并最多顺带排空 5 条他会话待办。 |
+| `--drain` | 是 | 最多排空 5 条待办（`stop-fallback` 按 `summary > planH1 > firstPrompt` 补齐）。 |
+| `--repair-legacy [--dry-run] [--limit <n>]` | 是 | 安全修复 `remote.annotations.title === last_auto_title` 且未锁定的旧态/烂标题，顺带将遗留 `rename_rules.json` 的 `includeGitBranch` 置 `false`。 |
+| `--rollback <last\|snapshotId> [--cid <id>]` | 是 | 执行反向快照回滚；自动改名来源回滚后自动置 `locked=1` 防回弹。 |
+| `--job <id>` / `--refresh-only` / `--refresh-once` | 是 | 兼容队列任务幂等执行与分页缓存刷新。 |

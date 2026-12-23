@@ -1,85 +1,64 @@
 # 01 — 产品需求文档 (PRD)
 
-> **版本**：V1.1.0 | **状态**：已发布（桌面 WebView 视觉点检待人工确认） | **核心命题**：自动改名只是保底，无感沉淀信号与秒级跨字段检索才是目标。
+> **版本**：V2.0.0 | **状态**：Released | **核心命题**：砍掉一切冗余界面，只把“无感自动起好名、学会你的口味、随对话演进更新”做到极致。
 
 ---
 
-## 1. 背景与核心洞察
+## 1. 背景与 v1.x 实证痛点
 
-1. **默认标题失真**：新会话首轮常以模糊指令（如“帮我看下报错”或 `/project-handoff 恢复`）启动，默认摘要易退化为宽泛英文短句。
-2. **外置工具滞后**：跳出软件手动批量整理，无法在对话结束后的 30 秒黄金记忆窗口内完成归类。
-3. **原生搜索盲区**（Antigravity 2.0）：
-   - 原生 `Ctrl+K` 多词查询要求词项落在同一字段内，跨字段组合易漏召回；
-   - 原生搜索不索引改动文件路径、单号、Tags 与 1 句人话结论；
-   - 已归档会话仍可被 `Ctrl+K` 搜到，适合用归档清理侧栏噪音。
+基于本机 `index.db` 全部 `124` 条会话与 `v1.1.0` 部署包（`1,091.9 KiB`）复盘：
+1. **界面冗余无人使用**：MCP Server（`586.2 KiB`）与 WebView UI（`364.4 KiB`）占打包体积 **89.1%**，核心命名与同步逻辑仅 **10.9%**；日常没人愿意打开侧栏工作台手动改名。
+2. **Stage 1 规则粗暴覆盖好标题**：模型尚未思考前用正则截断首句覆盖宿主原生摘要（如 `"3KU板卡K版本检索配置"` 被改坏成 `"【3KU】/ceo-team-orchestrator 请查看@你的会话了…"`）；单轮问答永不触发 Stage 2。
+3. **二阶封顶无法演进**：`stage >= 2` 后永久停机，长对话中途切题或定位真根因后标题不再刷新。
+4. **审美与前缀失配**：机械前置动词（如把问句“目前项目开发进度如何？”改成 `【ASC】实现 目前项目开发进度如何？`）、错误缩写（`Personal Cognitive OS → PCO`）、前缀双省略号（`【Inverter(archiv… · Cust…】`）与伪单号误捕（`L783-853`、`TO-247`、`ADR-0001`）。
 
 ---
 
-## 2. 产品范围分级（`v1.1.0`）
+## 2. 产品范围（`v2.0.0`）
 
 | 优先级 | 模块 | 核心能力 |
 | :--- | :--- | :--- |
-| **P0** | **无折叠两阶段自动改名** | `PreInvocation(invocationNum=0)` 注入静默 `apply-sync.mjs` 命令：Stage 1 零 Token 立牌；Stage 2A 对话内精修或 Stage 2B 无头 `agy -p` 精修。`Stop` Hook 被动只读索引并恒返回 `{}`。 |
-| **P0** | **三层隐式人工锁** | `auto-rename` 与 `batch-rename` 共享 3 层锁校验：本地 `locked`、`liveTitle != last_auto_title`、未立牌时保留已有 `【...】` 标题。 |
-| **P0** | **紧凑规则与冷启动迁移** | 支持 v2 `rename_rules.json`；默认 `includeGitBranch = false`；空库自动回填 `projectsDir` + `brainDir`，并自动迁移旧版 `rename_rules.json`。 |
-| **P1** | **`aux_pane` 趁热快改条** | 右侧栏 Pin Tab：Omnibox 快搜、备选标题芯片、`📌`/`⭐`/`📦`/`🔒` 开关、1 句结论即存、5 秒撤销 Toast。 |
-| **P1** | **`global` 精简四页工作台** | 左侧栏全页：总览检索（含 `⭐` 标星与行内改名）、批量整理（左表右检联动 + AI 润色）、命名规则（脏状态 + 折叠 JSON + 20 条沙盒）、改名记录（15 份快照反向回滚）。 |
-| **P1** | **本地 FTS5 全维索引** | `index.db`（`node:sqlite`）增量提取改动文件、分支、单号（过滤 CSS 十六进制色值与伪单号）、Tags 与结论；`<3` 字 CJK 自动降级 `LIKE`。 |
-| **P2** | **连续任务线与治理** | 预留 `group_id` / `conversationGroupId` 聚组字段与低值归档建议（后续版本深化）。 |
+| **P0** | **零 UI 极简架构** | 仅保留 `hooks.json` + `scripts/apply-sync.mjs` + 按需 `skills/session-compass/SKILL.md`；0 外部运行时依赖、0 常驻进程。 |
+| **P0** | **首轮即精准 + 多轮演进** | `PreInvocation(0)` 注入 3 行（`~85 tokens`）`[TitleSync]` 契约：`rev = 0` 必命名；`rev = 1` 零冷却纠偏；`rev >= 2` 冷却 `>= 2` 轮或切题词放行，Bigram 相似度 `> 0.75` 自动静默防闪烁。 |
+| **P0** | **手改锁与隐式偏好学习** | 严格分离 `annotations.title` 与 `state.summary`；手改 1 字立即置 `locked=1` 并自动写入 `learned_exemplars`，冷启动收割存量手工标题并做词法同源分层路由。 |
+| **P0** | **`Stop` 三级自愈与 404 熔断** | `Stop` 恒返 `{}`（兼容 Plan Mode `TERMINAL_STEP_TYPE`），首轮漏跑则入队 `stop-fallback` 由后续 `--drain` 补齐；`SIDE_QUESTION` 404 永久静默熔断。 |
+| **P1** | **CLI / Skill 低频运维** | 提供 `--status`、`--rollback last|<id>`、`--repair-legacy [--dry-run]`、`--set-alias <ws>=<tag>`。 |
 
 ### 显式非目标（Non-Goals）
-- **不做 OS 级桌面悬浮窗**：以 `aux_pane` Pin Tab 替代。
-- **不私改内部存储**：严禁读写 `.pb`、`.pbtxt` 或 Antigravity 内部 SQLite。
-- **不迁移无关模块**：不含存储瘦身、ZIP 备份与托盘宿主。
+- 不提供 WebView UI 面板、FTS5 全文工作台、批量润色前端或常驻 MCP Server。
+- 不直接读写 `.pb` / `.pbtxt` / Antigravity 内部 SQLite。
+- 不向主模型提示心算 Base64 参数，不用 `Stop(continue)` 折叠主回复。
 
 ---
 
-## 3. 紧凑高信息熵标题语法
+## 3. 个人命名 DNA（6 条审美定律）
 
-为兼顾侧栏前 20 字辨识度与原生 `Ctrl+K` 命中率，默认格式取消强制分支槽位：
-
-```text
-【{project}】{topic}
-```
-
-开启 `includeGitBranch: true` 时切换为：
-
-```text
-【{project} · {branch}】{topic}
-```
-
-- **正例**：
-  - `【ASC】修复 幂等回调超时 PROJ-204`
-  - `【payments-api · feat/refund】修复 回调超时 PLAT002-123`
-- **约束与清洗**：
-  - **视觉宽度上限**：`normalizeFinalTitle` 与按字素切分的 `truncateVisualWidth` 严格限制标题视觉宽度 `<= 48`（CJK/Emoji 安全）。
-  - **长仓名缩写**：超过 12 字符或视觉宽度 > 16 的项目名自动按分隔符/驼峰首字母缩写（如 `ASC`）。
-  - **Handoff 提炼**：`cleanPromptText` 自动提取 `/project-handoff` 消息中的 `核心目标：` 片段。
-  - **分支防误捕**：`branch-guard.ts` 拒绝零间隔中文黏连词、移除默认 `docs/` 分支前缀、拦截多段路径与常见文件后缀（`.md`/`.ts`/`.js` 等）。
-  - **单号清洗**：`isValidTicketEntity` 过滤 `PH-YYYYMMDD`、`UTF-8`、`NODE-22` 等伪单号，保留 `PLAT002-123`、`PROJ-204` 等合法单号。
-  - **保留已有标签**：`preserveExistingTag: true` 时保留已有非占位 `【...】` 标题。
+从 `40+` 条历史黄金手写标题（如 `【3KU】Boost 充电电流振荡`、`【UPS 1-3K】YLCK-EOD点放宽及BMS协议设置优化`、`【PCOS】推广计划`、`【feishu】工作流拓展方向`）提炼：
+1. **短稳前缀**：`【Tag】` 仅放产品域/子系统简称，严禁分支名与 `…`，`】` 后无空格。
+2. **零机械前置动词**：禁止以 `实现/修复/排查/调研/设计/关于` 开头（复合名词如 `设计变更表` 保留）。
+3. **高熵短语**：正文 4–14 字，总视觉宽 `<= 40`；剥尽 `@[...]`、多连写 `/slash`、`Dev_xx分支。` 与句尾问号/未闭合括号。
+4. **客户锚点与动作后置**：排障写“客户短名 + 物理现象”，变更写“核心对象 + 后置动作名词”。
+5. **保留英文原词**：原样保留 `Boost`、`BID`、`LN`、`DL2.5`、`ms级`、`EOD`、`PYL`、`RTO` 等专业术语。
+6. **过滤伪单号与重复前缀**：排除 `L<n>-<n>`、器件封装与文档号；自动去除 `【3KU】3KU板卡...` 等前缀回声。
 
 ---
 
-## 4. 量化验收标准（`AC-01` ~ `AC-18`）
+## 4. 量化验收标准（`AC-01` ~ `AC-15`）
 
 | 编号 | 验收项 | 量化门禁 |
 | :--- | :--- | :--- |
-| `AC-01` | Stage 1 无折叠立牌 | 新会话第 1 轮由 `PreInvocation(0)` 注入静默同步命令；`Stop` 恒返回 `{}` 不折叠主回复；`stage` 仅在写回成功后推进。 |
-| `AC-02` | Stage 2 语义精修 | 第 2–3 轮或出现文件/单号信号时触发 1 次精修；Stage 2B 默认模型 `gemini-4-hydrogen-low`（支持 `COMPASS_STAGE2_MODEL` 覆盖）。 |
-| `AC-03` | 三层隐式人工锁 | `auto-rename` 与 `batch-rename` 均在写前核验人工锁；手改标题后 0 覆写并置 `locked=1`。 |
-| `AC-04` | 子代理与防死循环 | 子代理（`conversationId !== rootConversationId`）、`COMPASS_INTERNAL_REFINE=1` 或非 `invocationNum=0` 均 100% 静默放行。 |
-| `AC-05` | 分支防误捕 | 拒绝中文黏连词、`docs/` 前缀、多段路径与文件后缀；显式分支（如 `分支: feat/auth`）正常提取。 |
-| `AC-06` | 低值会话识别 | 短寒暄标为低值；多轮或含文件/单号/结论的会话不再误标低值。 |
-| `AC-07` | 旧规则兼容与迁移 | 无损解析 v2 `rename_rules.json`；冷启动自动迁移一次并隐藏已迁移导入按钮。 |
-| `AC-08` | `aux_pane` 趁热条 | 展示快搜、备选芯片、状态开关、1 句结论即存、5 秒撤销 Toast 与仅失败横幅（桌面 WebView 视觉点检待人工确认）。 |
-| `AC-09` | `global` 四页工作台 | 总览检索含 `⭐` 与行内改名；批量表右检联动；规则脏徽标与折叠 JSON；快照隐藏原始 ID（桌面 WebView 视觉点检待人工确认）。 |
-| `AC-10` | 规则沙盒试跑 | 对最近 20 条真实会话即时预览，零写盘副作用。 |
-| `AC-11` | 快照反向回滚 | 保留最近 15 份快照；回滚时写反向快照、按需清空 Tags（`[]`），回滚自动改名时自动锁定防回弹。 |
-| `AC-12` | FTS5 全维检索 | 跨字段碎片组合 `<50 ms` 命中；`<3` 字 CJK 自动降级 `LIKE`；未传筛选器时默认包含已归档或按语义正确过滤。 |
-| `AC-13` | 宿主自适应渲染 | 自动识别 `aux_pane` / `global` 或 `compass_open.view`，移除顶栏模式切换，响应明暗主题变量（桌面 WebView 视觉点检待人工确认）。 |
-| `AC-14` | 状态即写即存 | `saveLocalMeta` 保持 `updatedAt` 不变并实时落盘；关闭面板零丢失。 |
-| `AC-15` | 合规写回边界 | 全仓零 `.pb`/`.pbtxt`/内部 DB 读写，所有写回经 `ConversationService/UpdateConversation`。 |
-| `AC-16` | 单文件规模门禁 | 34 个生产源码/脚本/UI 文件均 `<= 600` 物理行，`check-line-limits.mjs` 退出码 `0`。 |
-| `AC-17` | 插件严格校验 | `agy plugin validate --strict` 零告警；`ui://` HTML `< 1 MiB`。 |
-| `AC-18` | 隐私零泄露 | 仓库无雇主代号、私有邮箱或内网域名；私有规则仅存 `${PLUGIN_DATA}`。 |
+| `AC-01` | 零 UI 零依赖打包 | 0 `dependencies`、0 `node_modules`、无 `ui/`/`mcp_config.json`，`agy plugin validate --strict` 0 告警。 |
+| `AC-02` | 首轮精准无折叠 | `PreInvocation(0)` 注入 3 行 `[TitleSync]`，有工具轮可并行捎带，`Stop` 恒返 `{}`。 |
+| `AC-03` | 多轮演进与防抖 | `rev=1` 零冷却；`rev>=2` 冷却 `>= 2` 轮（切题词例外）；同前缀 Bigram `> 0.75` 静默跳过。 |
+| `AC-04` | 人工锁与列分离 | 仅比对 `annotations.title` 与 `last_auto_title`/`pending_auto_title`，`state.summary` 不误锁。 |
+| `AC-05` | 隐式偏好自学习 | 存量手工标题与未来每次手改自动过 5 道防毒门禁入 `learned_exemplars`。 |
+| `AC-06` | 双层前缀路由 | 词法同源专仓（`PCOS`/`feishu`/`ASC`/`3KU`）锁定不串仓；`Inverter(archive)` 动态路由硬件标签。 |
+| `AC-07` | 静态覆盖优先级 | 可选只读 `preferences.json` 的 `workspaceTags` 拥有最高优先级。 |
+| `AC-08` | 提示词与标题清洗 | 剥除 `@[...]`、多连写 `/slash`、`Dev_xx分支。`、机械动词、前缀回声、未闭合括号与危险元字符。 |
+| `AC-09` | 伪单号过滤 | 拒绝 `L783-853`、`TO-247`、`SOT-23`、`ADR-0001`、`ECO-2026`，保留 `PLAT002-123`、`PROJ-204`。 |
+| `AC-10` | `Stop` 三级兜底 | `rev=0` 漏跑（含 Plan Mode）入队 `stop-fallback`，`--drain` 按 `summary > planH1 > firstPrompt` 补齐。 |
+| `AC-11` | 404 永久熔断 | `SIDE_QUESTION` HTTP 404 置 `ephemeral=1, locked=1`，`failed=0`，退出码 `0`。 |
+| `AC-12` | 历史烂标题修复 | `--repair-legacy` 仅修 `remote.annotations.title === last_auto_title` 且命中旧态/指纹的会话，建回滚快照。 |
+| `AC-13` | 快照回滚与防回弹 | 保留 15 份快照；`--rollback last` 写反向快照并锁定自动改名来源防回弹。 |
+| `AC-14` | 单文件规模门禁 | 全部 `src/` 与 `scripts/` 文件（21 个）`<= 600` 物理行。 |
+| `AC-15` | 合规与隐私边界 | 零 `.pb`/`.pbtxt`/内部 DB 读写；个人规则与数据库仅存 `${PLUGIN_DATA}`。 |

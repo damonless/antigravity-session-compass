@@ -4,6 +4,7 @@ import { isValidTicketEntity } from '../rules/title-normalizer.js';
 
 export interface TranscriptSignals {
   firstUserPrompt: string;
+  recentUserPrompts: string[];
   userTurnCount: number;
   modelTurnCount: number;
   touchedFiles: string[];
@@ -16,6 +17,7 @@ const CSS_COLOR_PREFIX_RE =
   /(?:color|background|border|fill|stroke|shadow|outline|tint|rgb|rgba|hex)\s*[:=(]\s*[^;\n]*$/i;
 const FILE_EXT_PATH_RE =
   /\b(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|cs|c|h|cpp|hpp|json|md|yml|yaml|sql|html|css|sh|ps1)\b/g;
+const GENERIC_PLAN_HEADING_RE = /^(?:implementation plan|execution plan|plan|walkthrough|task|todo|计划书|实施计划)$/i;
 
 export function readGitHeadBranch(repoPath: string | null | undefined): string | null {
   if (!repoPath || !fs.existsSync(repoPath)) return null;
@@ -118,12 +120,44 @@ function addFileMatches(text: string, target: Set<string>, limit: number): void 
   }
 }
 
+export function extractLatestPlanHeading(artifactDirectoryPath: string | null | undefined): string | null {
+  if (!artifactDirectoryPath || !fs.existsSync(artifactDirectoryPath)) return null;
+  try {
+    const mdFiles = fs.readdirSync(artifactDirectoryPath, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.md'))
+      .map((e) => {
+        const full = path.join(artifactDirectoryPath, e.name);
+        const stat = fs.statSync(full);
+        const isPlan = /plan/i.test(e.name) ? 1 : 0;
+        return { full, mtimeMs: stat.mtimeMs, isPlan };
+      })
+      .sort((a, b) => b.isPlan - a.isPlan || b.mtimeMs - a.mtimeMs);
+
+    for (const file of mdFiles.slice(0, 3)) {
+      const head = fs.readFileSync(file.full, 'utf8').slice(0, 4096);
+      for (const line of head.split(/\r?\n/)) {
+        const match = line.match(/^#\s+(.+)$/);
+        if (!match?.[1]) continue;
+        let heading = match[1].trim();
+        heading = heading.replace(/^(?:implementation\s+plan|execution\s+plan|plan|实施计划|计划书)\s*[:：—-]\s*/i, '').trim();
+        if (heading.length >= 2 && !GENERIC_PLAN_HEADING_RE.test(heading)) {
+          return heading;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function extractTranscriptSignals(
   transcriptPath: string | null | undefined,
   maxBytes = 2 * 1024 * 1024
 ): TranscriptSignals {
   const empty: TranscriptSignals = {
     firstUserPrompt: '',
+    recentUserPrompts: [],
     userTurnCount: 0,
     modelTurnCount: 0,
     touchedFiles: [],
@@ -139,6 +173,7 @@ export function extractTranscriptSignals(
   }
 
   let firstUserPrompt = '';
+  const recentUserPrompts: string[] = [];
   let userTurnCount = 0;
   let modelTurnCount = 0;
   const files = new Set<string>();
@@ -160,9 +195,14 @@ export function extractTranscriptSignals(
 
     if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
       userTurnCount += 1;
-      if (!firstUserPrompt && content) {
+      if (content) {
         const reqMatch = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
-        firstUserPrompt = (reqMatch?.[1] ?? content).trim();
+        const prompt = (reqMatch?.[1] ?? content).trim();
+        if (!firstUserPrompt) firstUserPrompt = prompt;
+        if (prompt) {
+          recentUserPrompts.push(prompt);
+          if (recentUserPrompts.length > 2) recentUserPrompts.shift();
+        }
       }
     } else if (
       type === 'PLANNER_RESPONSE' ||
@@ -180,6 +220,7 @@ export function extractTranscriptSignals(
 
   return {
     firstUserPrompt,
+    recentUserPrompts,
     userTurnCount,
     modelTurnCount,
     touchedFiles: Array.from(files).map((f) => f.replace(/\\/g, '/')),

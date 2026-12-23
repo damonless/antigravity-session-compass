@@ -24,6 +24,7 @@ export interface SynthesizeInput {
   projectName?: string | null;
   gitBranchHint?: string | null;
   currentTitle?: string | null;
+  remoteSummary?: string | null;
   firstPrompt?: string | null;
   userTurnCount?: number;
   touchedFiles?: string[];
@@ -40,4 +41,32 @@ export interface SynthesizeResult {
   isLowValue: boolean;
   preservedExisting: boolean;
   matchedRuleId: string | null;
+}
+
+export type ExemplarSource = 'bootstrap' | 'human_edit';
+
+export interface LearnedExemplar {
+  conversationId: string;
+  projectName: string | null;
+  gitBranch: string | null;
+  tag: string;
+  body: string;
+  oldAutoTitle: string | null;
+  cueTokens: string[];
+  source: ExemplarSource;
+  updatedAt: string;
+}
+
+export interface StaticPreferencesConfig {
+  workspaceTags: Record<string, string>;
+  tagCues: Record<string, string[]>;
+  ignoreTags: string[];
+}
+
+export interface PrefixRoutingResult {
+  mode: 'locked' | 'choose';
+  primaryTag: string;
+  candidateTags: string[];
+  exemplars: LearnedExemplar[];
+  source: 'static_pref' | 'workspace_locked' | 'cue_routed' | 'fallback';
 }
