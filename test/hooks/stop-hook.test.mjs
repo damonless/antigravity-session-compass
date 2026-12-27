@@ -212,15 +212,54 @@ test('blind opening upgrades once at Turn 2 and handoff goal enriches short firs
     );
     assert.deepEqual(t3, {});
 
-    // Handoff enriches short prompt from PROJECT_STATE.md.
+    // Handoff enriches short and standard "读 PROJECT_STATE 继续上次" prompts from PROJECT_STATE.md.
     const ho = handlePreInvocationEvent(
-      { invocationNum: 0, conversationId: 'c-ho', rootConversationId: 'c-ho', workspacePaths: [wsDir], lastUserInput: '/project-handoff' },
+      { invocationNum: 0, conversationId: 'c-ho', rootConversationId: 'c-ho', workspacePaths: [wsDir], lastUserInput: '读 PROJECT_STATE 继续上次' },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
     assert.ok(ho.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 1'));
     const verify = new CompassStore(path.join(dataDir, 'index.db'));
     assert.equal(verify.getSession('c-ho')?.firstPrompt, '优化母线过压保护逻辑');
     verify.close();
+
+    // PLAN-0009 fires Gate 3 once, gets stored in entities, and does NOT re-trigger on next turn;
+    // pure <SYSTEM_MESSAGE> reactive wakeup payloads never inflate userTurnCount or trigger Gate 3.
+    const planTranscript = path.join(tmpDir, 'plan-repeat.jsonl');
+    const planLines = [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>初始化</USER_REQUEST>' }),
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>推进 PLAN-0009 实施</USER_REQUEST>' }),
+    ];
+    fs.writeFileSync(planTranscript, planLines.join('\n') + '\n', 'utf8');
+    const s2 = new CompassStore(path.join(dataDir, 'index.db'));
+    s2.upsertSession({ conversationId: 'c-plan-once', rev: 1, lastAutoTitle: '【ASC】初始化配置', firstPrompt: '初始化', userTurnCount: 1, lastPromptedTurn: 1 });
+    s2.close();
+
+    const pTurn2 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-plan-once', rootConversationId: 'c-plan-once', workspacePaths: [wsDir], transcriptPath: planTranscript, lastUserInput: '推进 PLAN-0009 实施' },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.ok(pTurn2.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 2'));
+
+    const sysWakeup = handlePreInvocationEvent(
+      {
+        invocationNum: 0,
+        conversationId: 'c-plan-once',
+        rootConversationId: 'c-plan-once',
+        workspacePaths: [wsDir],
+        transcriptPath: planTranscript,
+        lastUserInput: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>换个话题 PLAN-9999 PROJ-777</SYSTEM_MESSAGE>',
+      },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.deepEqual(sysWakeup, {});
+
+    planLines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>继续看 PLAN-0009 细节</USER_REQUEST>' }));
+    fs.writeFileSync(planTranscript, planLines.join('\n') + '\n', 'utf8');
+    const pTurn3 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-plan-once', rootConversationId: 'c-plan-once', workspacePaths: [wsDir], transcriptPath: planTranscript, lastUserInput: '继续看 PLAN-0009 细节' },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.deepEqual(pTurn3, {});
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

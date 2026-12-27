@@ -199,6 +199,11 @@ function resolveMentionLineageTag(mentions: ConversationMention[], store: Compas
   return null;
 }
 
+function isPureSystemWakeupInput(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return !/<USER_REQUEST>/i.test(raw) && /<SYSTEM_MESSAGE>/i.test(raw);
+}
+
 function mergeUniqueStrings(existing: string[] | undefined, incoming: string[]): string[] {
   return Array.from(new Set([...(existing ?? []), ...incoming]));
 }
@@ -246,23 +251,24 @@ export function handlePreInvocationEvent(
     const prevEntities = existing?.entities ?? [];
     const mergedFiles = mergeUniqueStrings(existing?.touchedFiles, signals.touchedFiles);
     const mergedEntities = mergeUniqueStrings(prevEntities, signals.entities);
+    const userLastInput = isPureSystemWakeupInput(input.lastUserInput) ? undefined : input.lastUserInput;
     const cleanedFirst = cleanPromptText(signals.firstUserPrompt);
-    const cleanedLast = cleanPromptText(input.lastUserInput);
-    const rawFirstSource = signals.firstUserPrompt || input.lastUserInput || '';
+    const cleanedLast = cleanPromptText(userLastInput);
+    const rawFirstSource = signals.firstUserPrompt || userLastInput || '';
     let effectiveFirst = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
-    if (/project-handoff|PROJECT_STATE/i.test(rawFirstSource) && cleanedFirst.length < 6) {
+    if (/project-handoff|PROJECT_STATE/i.test(rawFirstSource) && !/核心目标\s*[:：]/.test(rawFirstSource)) {
       const handoffGoal = extractHandoffGoalFromFile(rawFirstSource, wsCtx.primaryWorkspacePath, wsCtx.projectName);
       if (handoffGoal) effectiveFirst = handoffGoal;
     }
 
     const firstMentions = extractConversationMentions(rawFirstSource);
-    const lastMentions = extractConversationMentions(input.lastUserInput);
+    const lastMentions = extractConversationMentions(userLastInput);
     const lastLineageTag = resolveMentionLineageTag(lastMentions, store);
     const firstLineageTag = resolveMentionLineageTag(firstMentions, store);
     const lineageTag = lastLineageTag ?? firstLineageTag;
 
     const branch = resolveEffectiveBranch(wsCtx.gitBranchHint, effectiveFirst) ?? existing?.gitBranch ?? null;
-    const rawTurnCount = computeUserTurnCount(signals, input.lastUserInput, existing?.userTurnCount ?? 0);
+    const rawTurnCount = computeUserTurnCount(signals, userLastInput, existing?.userTurnCount ?? 0);
     const userTurnCount = effectiveFirst && rawTurnCount === 0 ? 1 : rawTurnCount;
     const effectiveRev = existing ? Math.max(existing.rev, existing.stage) : 0;
 
@@ -279,9 +285,9 @@ export function handlePreInvocationEvent(
         userTurnCount,
         lastPromptedTurn: existing?.lastPromptedTurn ?? 0,
         lastRenamedTurn: existing?.lastRenamedTurn ?? 0,
-        firstPrompt: signals.firstUserPrompt || existing?.firstPrompt || input.lastUserInput || null,
+        firstPrompt: signals.firstUserPrompt || existing?.firstPrompt || userLastInput || null,
         lastAutoTitle: existing?.lastAutoTitle ?? null,
-        lastUserInput: input.lastUserInput,
+        lastUserInput: userLastInput,
         knownEntities: prevEntities,
       });
 
@@ -362,8 +368,9 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
 
     const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
     const signals = extractTranscriptSignals(input.transcriptPath);
+    const userLastInput = isPureSystemWakeupInput(input.lastUserInput) ? undefined : input.lastUserInput;
     const cleanedFirst = cleanPromptText(signals.firstUserPrompt);
-    const cleanedLast = cleanPromptText(input.lastUserInput);
+    const cleanedLast = cleanPromptText(userLastInput);
     const effectivePrompt = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
     const branch = resolveEffectiveBranch(wsCtx.gitBranchHint, effectivePrompt) ?? existing?.gitBranch ?? null;
     const userTurnCount = Math.max(signals.userTurnCount, existing?.userTurnCount ?? 0);

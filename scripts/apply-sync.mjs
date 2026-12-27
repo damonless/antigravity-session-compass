@@ -164,8 +164,9 @@ function buildStatusReport(store, prefs, dataDir, limit = 10) {
     }
   }
   const learnedWorkspaces = {};
+  const stableTagWeights = store.listStableAutoTagCounts();
   for (const [ws, counts] of workspaceMap.entries()) {
-    const routing = resolvePrefixRouting({ projectName: ws }, exemplars, prefs);
+    const routing = resolvePrefixRouting({ projectName: ws }, exemplars, prefs, { stableTagWeights });
     learnedWorkspaces[ws] = { mode: routing.mode, primaryTag: routing.primaryTag, candidates: routing.candidateTags, counts };
   }
   return {
@@ -272,7 +273,8 @@ async function runRepairLegacy(client, store, prefs, dataDir, opts) {
         entities: s.entities,
       },
       exemplars,
-      prefs
+      prefs,
+      { stableTagWeights: store.listStableAutoTagCounts() }
     );
     const bracketMatch = remoteAnnTitle.match(/^【([^【】]+)】([\s\S]*)$/);
     const existingBody = (bracketMatch?.[2] ?? '').trim();

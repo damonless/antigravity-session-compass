@@ -175,9 +175,16 @@ export function computeBlacklistedTags(exemplars: LearnedExemplar[]): Set<string
   const activelyChosenCount = new Map<string, number>();
 
   for (const ex of exemplars) {
-    if (ex.source !== 'human_edit') continue;
     const exTagLower = ex.tag.trim().toLowerCase();
-    if (!exTagLower) continue;
+    if (!exTagLower || isPlaceholderTag(ex.tag) || isNeutralEscapeTag(ex.tag)) continue;
+
+    if (ex.source === 'bootstrap') {
+      if (!isInheritedUnverifiedPrefix(ex)) {
+        activelyChosenCount.set(exTagLower, (activelyChosenCount.get(exTagLower) ?? 0) + 1);
+      }
+      continue;
+    }
+    if (ex.source !== 'human_edit') continue;
 
     const oldTag = ex.oldAutoTitle ? extractBracketTag(ex.oldAutoTitle)?.tag?.trim() ?? '' : '';
     const oldTagLower = oldTag.toLowerCase();

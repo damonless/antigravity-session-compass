@@ -255,7 +255,7 @@ function addTicketMatches(text: string, target: Set<string>, limit: number): voi
   if (target.size >= limit) return;
   for (const match of text.matchAll(TICKET_RE)) {
     const val = match[0]?.trim();
-    if (!val || !isValidTicketEntity(val)) continue;
+    if (!val || (!isValidTicketEntity(val) && !/^PLAN-\d{4,}$/.test(val))) continue;
     target.add(val);
     if (target.size >= limit) break;
   }

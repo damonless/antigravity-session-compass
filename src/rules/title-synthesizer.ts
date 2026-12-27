@@ -39,7 +39,7 @@ export function cleanPromptText(raw: string | null | undefined): string {
   text = text
     .replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '')
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*$/i, '')
-    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ');
+    .replace(/(?:The following is a\s+<SYSTEM_MESSAGE>[^\n]*\n\s*)?<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, ' ');
 
   const hasHandoffCue = /\/?project-handoff\b/i.test(text);
 
@@ -63,7 +63,7 @@ export function cleanPromptText(raw: string | null | undefined): string {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/@\[[^\]]+\]/g, ' ')
     .replace(/file:\/\/\/[^\s]+/gi, ' ')
-    .replace(/[A-Za-z]:\\[^\s,，。；;]+/g, ' ');
+    .replace(/[A-Za-z]:[\\/][^\s,，。；;]+/g, ' ');
 
   text = text
     .replace(/^[#>*\-\d.]+\s+/gm, '')

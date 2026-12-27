@@ -382,4 +382,42 @@ test('locks 1-3k-ups-hv to UPS 1-3KH via Jaccard homology and prioritizes local 
 
   const customRoute = resolvePrefixRouting({ projectName: 'orbit-engine', promptText: '' }, pool);
   assert.equal(customRoute.primaryTag, '飞轮');
+
+  // Bootstrap positive exemplars protect mature tags from being auto-blacklisted after 2 misroutes.
+  const bootstrapProtected = computeBlacklistedTags([
+    {
+      conversationId: 'b-1',
+      projectName: 'multi-box',
+      gitBranch: 'main',
+      tag: 'CoreNet',
+      body: '链路心跳超时',
+      oldAutoTitle: null,
+      cueTokens: [],
+      source: 'bootstrap',
+      updatedAt: '2026-12-20T00:00:00Z',
+    },
+    {
+      conversationId: 'r-1',
+      projectName: 'multi-box',
+      gitBranch: 'main',
+      tag: 'Storage',
+      body: '刷盘延迟定位',
+      oldAutoTitle: '【CoreNet】刷盘延迟定位',
+      cueTokens: [],
+      source: 'human_edit',
+      updatedAt: '2026-12-25T00:00:00Z',
+    },
+    {
+      conversationId: 'r-2',
+      projectName: 'multi-box',
+      gitBranch: 'main',
+      tag: 'Storage',
+      body: '写放大优化',
+      oldAutoTitle: '【CoreNet】写放大优化',
+      cueTokens: [],
+      source: 'human_edit',
+      updatedAt: '2026-12-26T00:00:00Z',
+    },
+  ]);
+  assert.equal(bootstrapProtected.has('corenet'), false);
 });
