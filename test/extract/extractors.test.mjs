@@ -6,6 +6,8 @@ import path from 'node:path';
 import { CompassStore } from '../../dist/index/store.js';
 import { decodeFileUriToPath, loadProjectRegistry } from '../../dist/extract/project-registry.js';
 import {
+  extractConversationMentions,
+  extractHandoffGoalFromFile,
   extractLatestPlanHeading,
   extractTranscriptSignals,
   readGitHeadBranch,
@@ -200,6 +202,91 @@ test('resolveDefaultDataDir and bootstrapStoreIfEmpty import transcripts once', 
     } finally {
       store.close();
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractConversationMentions merges USER_REQUEST mentions with ADDITIONAL_METADATA IDs', () => {
+  const raw = [
+    '<USER_REQUEST>',
+    '请参考 @[conversation:"【UPS 1-3K】EOD点放宽"] 以及 @[conversation:【BMS】RTO估算]',
+    '</USER_REQUEST>',
+    '<ADDITIONAL_METADATA>',
+    'The mention is a [Conversation]: Conversation ID: 11111111-2222-3333-4444-555555555555, Title: 【UPS 1-3K】EOD点放宽',
+    'Another is a [Conversation]: Conversation ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, Title: 【PCOS】架构设计',
+    '</ADDITIONAL_METADATA>',
+  ].join('\n');
+
+  const mentions = extractConversationMentions(raw);
+  assert.equal(mentions.length, 3);
+  assert.deepEqual(mentions[0], {
+    conversationId: '11111111-2222-3333-4444-555555555555',
+    title: '【UPS 1-3K】EOD点放宽',
+    tag: 'UPS 1-3K',
+    topic: 'EOD点放宽',
+  });
+  assert.deepEqual(mentions[1], {
+    conversationId: null,
+    title: '【BMS】RTO估算',
+    tag: 'BMS',
+    topic: 'RTO估算',
+  });
+  assert.deepEqual(mentions[2], {
+    conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    title: '【PCOS】架构设计',
+    tag: 'PCOS',
+    topic: '架构设计',
+  });
+});
+
+test('extractHandoffGoalFromFile reads <=4KB goal from explicit, workspace, or handoff fallback paths and respects maxAgeMs', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-handoff-'));
+  try {
+    const wsDir = path.join(tmpDir, 'repo');
+    const homeDir = path.join(tmpDir, 'home');
+    const explicitPath = path.join(tmpDir, 'custom', 'PROJECT_STATE.md');
+    const wsStatePath = path.join(wsDir, 'PROJECT_STATE.md');
+    const fallbackPath = path.join(homeDir, '.gemini', 'handoffs', 'demo-proj', 'PROJECT_STATE.md');
+    fs.mkdirSync(path.dirname(explicitPath), { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(fallbackPath), { recursive: true });
+
+    const padding = 'x'.repeat(8192);
+    const tailOnlyPath = path.join(tmpDir, 'custom', 'TAIL_PROJECT_STATE.md');
+    fs.writeFileSync(explicitPath, `# 状态\n- 核心目标：完成 PROJ-101 规则校验\n${padding}\n- 核心目标：不应读到的尾部\n`, 'utf8');
+    fs.writeFileSync(tailOnlyPath, `# 状态\n${padding}\n- 核心目标：超出4KB尾部目标\n`, 'utf8');
+    fs.writeFileSync(wsStatePath, '# 状态\n- 核心目标：工作区默认目标\n', 'utf8');
+    fs.writeFileSync(fallbackPath, '# 状态\n- 核心目标：主目录回退目标\n', 'utf8');
+
+    const nowMs = Date.now();
+    assert.equal(
+      extractHandoffGoalFromFile('/project-handoff 恢复', wsDir, 'demo-proj', { homeDir, nowMs }),
+      '工作区默认目标'
+    );
+    assert.equal(
+      extractHandoffGoalFromFile(`project-handoff\n交接载体：${explicitPath}`, wsDir, 'demo-proj', { homeDir, nowMs }),
+      '完成 PROJ-101 规则校验'
+    );
+    assert.equal(
+      extractHandoffGoalFromFile(`project-handoff\n交接载体：${tailOnlyPath}`, path.join(tmpDir, 'missing-ws'), 'missing-proj', { homeDir, nowMs }),
+      null
+    );
+    assert.equal(
+      extractHandoffGoalFromFile('请读 PROJECT_STATE', path.join(tmpDir, 'missing-ws'), 'demo-proj', { homeDir, nowMs }),
+      '主目录回退目标'
+    );
+    assert.equal(
+      extractHandoffGoalFromFile('普通会话无交接关键词', wsDir, 'demo-proj', { homeDir, nowMs }),
+      null
+    );
+
+    const staleTime = new Date(nowMs - 2 * 86_400_000);
+    fs.utimesSync(wsStatePath, staleTime, staleTime);
+    assert.equal(
+      extractHandoffGoalFromFile('/project-handoff 恢复', wsDir, 'missing-proj', { homeDir, nowMs, maxAgeMs: 86_400_000 }),
+      null
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

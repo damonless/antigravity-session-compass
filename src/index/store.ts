@@ -1,12 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { extractCueTokens, validateExemplar } from '../rules/preference-learner.js';
+import { extractCueTokens, makeStableTagWeightKey, validateExemplar } from '../rules/preference-learner.js';
+import { extractBracketTag } from '../rules/title-normalizer.js';
 import type { ExemplarSource, LearnedExemplar } from '../rules/types.js';
-import { initializeSchema } from './schema.js';
+import {
+  getSyncMetaRaw,
+  initializeSchema,
+  parseJsonArray,
+  runV2MigrationIfNeeded,
+  runV2_1HygieneMigrationIfNeeded,
+  setSyncMetaRaw,
+  upsertExemplarRow,
+} from './schema.js';
 import type {
   JobStatus,
   PendingJobRecord,
+  PolledRemoteSessionRow,
   SessionRecord,
   SnapshotBatchSummary,
   SnapshotEntry,
@@ -16,6 +26,7 @@ import type {
 export type {
   JobStatus,
   PendingJobRecord,
+  PolledRemoteSessionRow,
   SessionRecord,
   SnapshotBatchSummary,
   SnapshotEntry,
@@ -23,16 +34,6 @@ export type {
 } from './types.js';
 
 const MAX_SNAPSHOT_BATCHES = 15;
-
-function parseJsonArray(raw: unknown): string[] {
-  if (typeof raw !== 'string' || !raw) return [];
-  try {
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
 
 function parseSyncStatus(raw: unknown): SyncStatus {
   return raw === 'pending' || raw === 'failed' ? raw : 'synced';
@@ -53,6 +54,7 @@ function rowToSession(row: Record<string, unknown>): SessionRecord {
     stage: Number(row.stage ?? 0),
     rev: Number(row.rev ?? 0),
     lastRenamedTurn: Number(row.last_renamed_turn ?? 0),
+    lastPromptedTurn: Number(row.last_prompted_turn ?? 0),
     pinned: Number(row.pinned ?? 0) === 1,
     starred: Number(row.starred ?? 0) === 1,
     archived: Number(row.archived ?? 0) === 1,
@@ -104,81 +106,12 @@ export class CompassStore {
     }
     this.db = new DatabaseSync(dbPath);
     initializeSchema(this.db);
-    this.runV2MigrationIfNeeded();
+    runV2MigrationIfNeeded(this.db);
+    runV2_1HygieneMigrationIfNeeded(this.db);
   }
 
   close(): void {
     this.db.close();
-  }
-
-  private runV2MigrationIfNeeded(): void {
-    if (this.getSyncMeta('v2_migrated_at') !== null) return;
-    this.db.exec('BEGIN');
-    try {
-      this.db.exec('UPDATE sessions SET rev = stage WHERE rev = 0 AND stage > 0');
-      const rows = this.db.prepare(`
-        SELECT conversation_id, project_name, git_branch, live_title, last_auto_title,
-               first_prompt, entities_json, updated_at
-        FROM sessions
-        WHERE live_title LIKE '【%】%'
-          AND (locked = 1 OR last_auto_title IS NULL OR live_title != last_auto_title)
-      `).all() as Array<Record<string, unknown>>;
-
-      for (const r of rows) {
-        const liveTitle = String(r.live_title ?? '');
-        const firstPrompt = (r.first_prompt as string | null) ?? null;
-        const validated = validateExemplar(liveTitle, firstPrompt);
-        if (!validated) continue;
-        const entities = parseJsonArray(r.entities_json);
-        const cueTokens = extractCueTokens(
-          `${(r.git_branch as string | null) ?? ''} ${validated.body} ${firstPrompt ?? ''} ${entities.join(' ')}`
-        );
-        this.upsertExemplarRaw({
-          conversationId: String(r.conversation_id),
-          projectName: (r.project_name as string | null) ?? null,
-          gitBranch: (r.git_branch as string | null) ?? null,
-          tag: validated.tag,
-          body: validated.body,
-          oldAutoTitle: (r.last_auto_title as string | null) ?? null,
-          cueTokens,
-          source: 'bootstrap',
-          updatedAt: String(r.updated_at ?? new Date().toISOString()),
-        });
-      }
-      this.setSyncMeta('v2_migrated_at', new Date().toISOString());
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  private upsertExemplarRaw(ex: LearnedExemplar): void {
-    this.db.prepare(`
-      INSERT INTO learned_exemplars (
-        conversation_id, project_name, git_branch, tag, body, old_auto_title,
-        cue_tokens_json, source, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(conversation_id) DO UPDATE SET
-        project_name = excluded.project_name,
-        git_branch = excluded.git_branch,
-        tag = excluded.tag,
-        body = excluded.body,
-        old_auto_title = excluded.old_auto_title,
-        cue_tokens_json = excluded.cue_tokens_json,
-        source = excluded.source,
-        updated_at = excluded.updated_at
-    `).run(
-      ex.conversationId,
-      ex.projectName,
-      ex.gitBranch,
-      ex.tag,
-      ex.body,
-      ex.oldAutoTitle,
-      JSON.stringify(ex.cueTokens),
-      ex.source,
-      ex.updatedAt
-    );
   }
 
   upsertExemplar(input: {
@@ -195,7 +128,8 @@ export class CompassStore {
     const validated = validateExemplar(input.title, input.firstPrompt);
     if (!validated) return null;
     const cueTokens = extractCueTokens(
-      `${input.gitBranch ?? ''} ${validated.body} ${input.firstPrompt ?? ''} ${(input.entities ?? []).join(' ')}`
+      `${input.firstPrompt ?? ''} ${(input.entities ?? []).join(' ')} ${input.gitBranch ?? ''}`,
+      { boostText: validated.body }
     );
     const exemplar: LearnedExemplar = {
       conversationId: input.conversationId,
@@ -208,7 +142,7 @@ export class CompassStore {
       source: input.source ?? 'human_edit',
       updatedAt: input.updatedAt ?? new Date().toISOString(),
     };
-    this.upsertExemplarRaw(exemplar);
+    upsertExemplarRow(this.db, exemplar);
     return exemplar;
   }
 
@@ -252,6 +186,7 @@ export class CompassStore {
       stage: patch.stage !== undefined ? patch.stage : (existing?.stage ?? 0),
       rev: patch.rev !== undefined ? patch.rev : (existing?.rev ?? 0),
       lastRenamedTurn: patch.lastRenamedTurn !== undefined ? patch.lastRenamedTurn : (existing?.lastRenamedTurn ?? 0),
+      lastPromptedTurn: patch.lastPromptedTurn !== undefined ? patch.lastPromptedTurn : (existing?.lastPromptedTurn ?? 0),
       pinned: patch.pinned !== undefined ? patch.pinned : (existing?.pinned ?? false),
       starred: patch.starred !== undefined ? patch.starred : (existing?.starred ?? false),
       archived: patch.archived !== undefined ? patch.archived : (existing?.archived ?? false),
@@ -272,18 +207,18 @@ export class CompassStore {
       INSERT INTO sessions (
         conversation_id, project_id, project_name, git_branch, live_title, last_auto_title,
         pending_auto_title, remote_summary, locked, ephemeral, stage, rev, last_renamed_turn,
-        pinned, starred, archived, tags_json, group_id, first_prompt, outcome_summary,
+        last_prompted_turn, pinned, starred, archived, tags_json, group_id, first_prompt, outcome_summary,
         user_note, touched_files_json, entities_json, sync_status, sync_error, user_turn_count, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(conversation_id) DO UPDATE SET
         project_id = excluded.project_id, project_name = excluded.project_name,
         git_branch = excluded.git_branch, live_title = excluded.live_title,
         last_auto_title = excluded.last_auto_title, pending_auto_title = excluded.pending_auto_title,
         remote_summary = excluded.remote_summary, locked = excluded.locked,
         ephemeral = excluded.ephemeral, stage = excluded.stage, rev = excluded.rev,
-        last_renamed_turn = excluded.last_renamed_turn, pinned = excluded.pinned,
-        starred = excluded.starred, archived = excluded.archived, tags_json = excluded.tags_json,
-        group_id = excluded.group_id, first_prompt = excluded.first_prompt,
+        last_renamed_turn = excluded.last_renamed_turn, last_prompted_turn = excluded.last_prompted_turn,
+        pinned = excluded.pinned, starred = excluded.starred, archived = excluded.archived,
+        tags_json = excluded.tags_json, group_id = excluded.group_id, first_prompt = excluded.first_prompt,
         outcome_summary = excluded.outcome_summary, user_note = excluded.user_note,
         touched_files_json = excluded.touched_files_json, entities_json = excluded.entities_json,
         sync_status = excluded.sync_status, sync_error = excluded.sync_error,
@@ -292,7 +227,7 @@ export class CompassStore {
       merged.conversationId, merged.projectId, merged.projectName, merged.gitBranch,
       merged.liveTitle, merged.lastAutoTitle, merged.pendingAutoTitle, merged.remoteSummary,
       merged.locked ? 1 : 0, merged.ephemeral ? 1 : 0, merged.stage, merged.rev,
-      merged.lastRenamedTurn, merged.pinned ? 1 : 0, merged.starred ? 1 : 0,
+      merged.lastRenamedTurn, merged.lastPromptedTurn, merged.pinned ? 1 : 0, merged.starred ? 1 : 0,
       merged.archived ? 1 : 0, JSON.stringify(merged.tags), merged.groupId, merged.firstPrompt,
       merged.outcomeSummary, merged.userNote, JSON.stringify(merged.touchedFiles),
       JSON.stringify(merged.entities), merged.syncStatus, merged.syncError,
@@ -390,18 +325,76 @@ export class CompassStore {
     }));
   }
 
+  listStableAutoTagCounts(options?: { minTurns?: number; minAgeMs?: number; nowMs?: number }): Map<string, number> {
+    const minTurns = options?.minTurns ?? 3;
+    const minAgeMs = options?.minAgeMs ?? 86_400_000;
+    const nowMs = options?.nowMs ?? Date.now();
+    const rows = this.db.prepare(`
+      SELECT project_name, last_auto_title, updated_at FROM sessions
+      WHERE locked = 0 AND ephemeral = 0 AND user_turn_count >= ?
+        AND last_auto_title IS NOT NULL AND project_name IS NOT NULL
+    `).all(minTurns) as Array<Record<string, unknown>>;
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      const updatedMs = Date.parse(String(r.updated_at ?? ''));
+      if (!Number.isFinite(updatedMs) || nowMs - updatedMs < minAgeMs) continue;
+      const tag = extractBracketTag(String(r.last_auto_title ?? ''))?.tag?.trim();
+      const projectName = String(r.project_name ?? '').trim();
+      if (!tag || !projectName) continue;
+      const key = makeStableTagWeightKey(projectName, tag);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  applyPolledRemoteSessions(rows: PolledRemoteSessionRow[]): void {
+    if (rows.length === 0) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO sessions (
+          conversation_id, project_id, live_title, remote_summary, locked,
+          pinned, starred, archived, tags_json, group_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+          project_id = COALESCE(?, sessions.project_id),
+          live_title = excluded.live_title,
+          remote_summary = excluded.remote_summary,
+          locked = CASE WHEN excluded.locked = 1 THEN 1 ELSE sessions.locked END,
+          pinned = COALESCE(?, sessions.pinned),
+          starred = COALESCE(?, sessions.starred),
+          archived = COALESCE(?, sessions.archived),
+          tags_json = COALESCE(?, sessions.tags_json),
+          group_id = COALESCE(?, sessions.group_id),
+          updated_at = excluded.updated_at
+      `);
+      for (const r of rows) {
+        const proj = r.projectId ?? null;
+        const pinnedArg = r.pinned === undefined ? null : (r.pinned ? 1 : 0);
+        const starredArg = r.starred === undefined ? null : (r.starred ? 1 : 0);
+        const archivedArg = r.archived === undefined ? null : (r.archived ? 1 : 0);
+        const tagsArg = r.tags === undefined ? null : JSON.stringify(r.tags);
+        const groupArg = r.groupId ?? null;
+        stmt.run(
+          r.conversationId, proj, r.liveTitle, r.remoteSummary, r.locked ? 1 : 0,
+          r.pinned ? 1 : 0, r.starred ? 1 : 0, r.archived ? 1 : 0,
+          JSON.stringify(r.tags ?? []), groupArg, r.updatedAt,
+          proj, pinnedArg, starredArg, archivedArg, tagsArg, groupArg
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   getSyncMeta(key: string): string | null {
-    const row = this.db
-      .prepare('SELECT value FROM sync_meta WHERE key = ?')
-      .get(key) as { value?: unknown } | undefined;
-    return typeof row?.value === 'string' ? row.value : null;
+    return getSyncMetaRaw(this.db, key);
   }
 
   setSyncMeta(key: string, value: string): void {
-    this.db.prepare(`
-      INSERT INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `).run(key, value, new Date().toISOString());
+    setSyncMetaRaw(this.db, key, value);
   }
 
   enqueueJob(jobId: string, payload: unknown): void {

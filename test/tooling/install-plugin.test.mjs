@@ -73,7 +73,7 @@ function startMockLsServer(initialConvs) {
   });
 }
 
-test('standalone v2.0.0 install ships zero-dependency, zero-UI/MCP bundle and passes agy plugin validate --strict', async () => {
+test('standalone v2.0.1 install ships zero-dependency, zero-UI/MCP bundle and passes agy plugin validate --strict', async () => {
   const tmpRoot = makeTempDir('compass-v2-validate-');
   const tmpPluginDir = path.join(tmpRoot, 'session-compass');
   try {
@@ -85,13 +85,15 @@ test('standalone v2.0.0 install ships zero-dependency, zero-UI/MCP bundle and pa
     const summary = JSON.parse(stdout);
     assert.equal(summary.ok, true);
     assert.equal(summary.mode, 'install');
-    assert.equal(summary.version, '2.0.0');
+    assert.equal(summary.version, '2.0.1');
     assert.equal(summary.validated, true);
     assert.ok(summary.runtimeBytes > 0 && summary.runtimeBytes < 200 * 1024, `Expected slim bundle <200 KiB, got ${summary.runtimeBytes}`);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'node_modules')), false);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'mcp_config.json')), false);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'ui')), false);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'mcp')), false);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'rules', 'cue-tokenizer.js')), true);
+    assert.equal(fs.existsSync(path.join(tmpPluginDir, 'dist', 'sync', 'remote-poller.js')), true);
     assert.equal(fs.existsSync(path.join(tmpPluginDir, 'skills', 'session-compass', 'SKILL.md')), true);
 
     const { stdout: valOut } = await execFileAsync(
@@ -208,7 +210,7 @@ test('default install/check/uninstall output is human-friendly Chinese while --j
       { cwd: REPO_ROOT }
     );
     assert.equal(installOut.trimStart().startsWith('{'), false);
-    assert.ok(installOut.includes('2.0.0'));
+    assert.ok(installOut.includes('2.0.1'));
     assert.ok(installOut.includes('command(node *apply-sync.mjs*)'));
     assert.ok(installOut.includes('preferences.json'));
 
@@ -219,7 +221,7 @@ test('default install/check/uninstall output is human-friendly Chinese while --j
     );
     const checkSummary = JSON.parse(checkJsonOut);
     assert.equal(checkSummary.ok, true);
-    assert.equal(checkSummary.version, '2.0.0');
+    assert.equal(checkSummary.version, '2.0.1');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

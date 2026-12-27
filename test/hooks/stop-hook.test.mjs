@@ -47,8 +47,6 @@ test('gate isolation blocks subagents, recursion, non-zero invocationNum, and er
     shouldHandlePreInvocationEvent({ invocationNum: 0, conversationId: 'root', rootConversationId: 'root', lastUserInput: '排查超时' }),
     true
   );
-
-  // Stop hook accepts Plan Mode TERMINAL_STEP_TYPE while still rejecting ERROR / USER_CANCELED / subagents.
   assert.equal(
     shouldHandleStopEvent({ conversationId: 'root', rootConversationId: 'root', terminationReason: 'TERMINAL_STEP_TYPE', fullyIdle: true, continuationActive: false }),
     true
@@ -67,11 +65,12 @@ test('gate isolation blocks subagents, recursion, non-zero invocationNum, and er
   );
 });
 
-test('PreInvocation [TitleSync] handles Turn 1 mandatory, Turn 2 zero-cooldown, rev>=2 cooldown, and pivot override', () => {
+test('PreInvocation enforces Reactive Wakeup idempotency, 30-turn silence, blind upgrade, and Gate 3 hard pivots', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-preinv-'));
   const projectsDir = path.join(tmpDir, 'projects');
   const dataDir = path.join(tmpDir, 'data');
   const wsDir = path.join(tmpDir, 'Personal Cognitive OS');
+  const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
   fs.mkdirSync(projectsDir, { recursive: true });
   fs.mkdirSync(wsDir, { recursive: true });
   fs.writeFileSync(
@@ -83,64 +82,155 @@ test('PreInvocation [TitleSync] handles Turn 1 mandatory, Turn 2 zero-cooldown, 
   try {
     const store = new CompassStore(path.join(dataDir, 'index.db'));
     store.upsertExemplar({ conversationId: 'e1', projectName: 'Personal Cognitive OS', title: '【PCOS】推广计划', source: 'bootstrap' });
+    store.upsertSession({ conversationId: 'prev-ups', projectName: '1-3k-ups-hv', liveTitle: '【UPS 1-3K】温升降额BCF问题' });
     store.close();
 
-    // Turn 1 (rev 0): injects mandatory --rev 1 contract with locked 【PCOS】 prefix.
-    const t1 = handlePreInvocationEvent(
-      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], lastUserInput: '查看当前项目状态' },
+    // Turn 1 transcript with 1 user turn.
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>查看当前项目状态</USER_REQUEST>' }) + '\n',
+      'utf8'
+    );
+
+    const t1First = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: '查看当前项目状态' },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
-    const msg1 = t1.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
-    assert.ok(msg1.includes('--cid c-flow'));
+    const msg1 = t1First.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(msg1.includes('--quiet --cid c-flow'));
     assert.ok(msg1.includes('--rev 1'));
     assert.ok(msg1.includes('固定【PCOS】'));
-    assert.ok(msg1.includes('【PCOS】推广计划'));
 
-    // Simulate Turn 1 inline sync finished (rev=1, lastRenamedTurn=1).
+    // Multi-subagent Reactive Wakeup on same Turn 1 must return {} 100% of the time.
+    for (let i = 0; i < 4; i += 1) {
+      const wake = handlePreInvocationEvent(
+        { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: '查看当前项目状态' },
+        { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+      );
+      assert.deepEqual(wake, {});
+    }
+
+    // Simulate Turn 1 inline sync finished with a concrete business title.
     const s1 = new CompassStore(path.join(dataDir, 'index.db'));
-    s1.upsertSession({ conversationId: 'c-flow', rev: 1, lastAutoTitle: '【PCOS】项目进度', lastRenamedTurn: 1, userTurnCount: 1 });
+    s1.upsertSession({ conversationId: 'c-flow', rev: 1, lastAutoTitle: '【PCOS】温升降额BCF问题', lastRenamedTurn: 1, userTurnCount: 1, lastPromptedTurn: 1 });
     s1.close();
 
-    // Turn 2 (rev 1): zero-cooldown golden pivot window injects negative-default --rev 2 contract.
-    const t2 = handlePreInvocationEvent(
-      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], lastUserInput: '命名效果很差' },
+    // Turns 2..30 without pivot cues stay completely silent (1 total injection across 30 turns).
+    let injectedCount = 1;
+    const lines = [JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>查看当前项目状态</USER_REQUEST>' })];
+    for (let turn = 2; turn <= 30; turn += 1) {
+      const prompt = `补充第${turn}项普通细节`;
+      lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` }));
+      fs.writeFileSync(transcriptPath, lines.join('\n') + '\n', 'utf8');
+      const out = handlePreInvocationEvent(
+        { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: prompt },
+        { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+      );
+      if (out.injectSteps) injectedCount += 1;
+      assert.deepEqual(out, {}, `Expected silent turn ${turn}`);
+    }
+    assert.equal(injectedCount, 1);
+
+    // Turn 31 introduces brand-new Jira ticket PROJ-644 (already flushed in transcript) -> triggers Gate 3!
+    const t31Prompt = '顺便核查 PROJ-644 回归问题';
+    lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>${t31Prompt}</USER_REQUEST>` }));
+    fs.writeFileSync(transcriptPath, lines.join('\n') + '\n', 'utf8');
+    const t31 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: t31Prompt },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
-    const msg2 = t2.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
-    assert.ok(msg2.includes('默认勿调用'));
-    assert.ok(msg2.includes('--rev 2'));
+    assert.ok(t31.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 2'));
 
-    // Simulate Turn 2 updated title (rev=2, lastRenamedTurn=2).
-    const s2 = new CompassStore(path.join(dataDir, 'index.db'));
-    s2.upsertSession({ conversationId: 'c-flow', rev: 2, lastAutoTitle: '【PCOS】命名劣化排查', lastRenamedTurn: 2, userTurnCount: 2 });
-    s2.close();
-
-    // Turn 3 (rev 2, Δturn = 1, no pivot cue): silent {} due to cooldown.
-    const t3 = handlePreInvocationEvent(
-      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], lastUserInput: '再详细说说原因' },
+    // Turn 32 introduces PLAN-0009 -> triggers Gate 3!
+    const t32Prompt = '对照 PLAN-0009 审视方案';
+    lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>${t32Prompt}</USER_REQUEST>` }));
+    fs.writeFileSync(transcriptPath, lines.join('\n') + '\n', 'utf8');
+    const t32 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: t32Prompt },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
-    assert.deepEqual(t3, {});
+    assert.ok(t32.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 2'));
 
-    // Turn 3 with explicit pivot cue overrides cooldown!
-    const t3Pivot = handlePreInvocationEvent(
-      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], lastUserInput: '换个问题看下数据库锁' },
+    // Turn 33 mentions another product conversation by ID -> Gate 3 + temporary cross-product choose mode!
+    const t33Prompt = '<USER_REQUEST>参考 @[conversation:prev-ups] 排查</USER_REQUEST><ADDITIONAL_METADATA>prev-ups is a [Conversation]: Conversation ID: prev-ups</ADDITIONAL_METADATA>';
+    const sMention = new CompassStore(path.join(dataDir, 'index.db'));
+    sMention.upsertSession({ conversationId: '00000000-0000-0000-0000-000000000001', projectName: '1-3k-ups-hv', liveTitle: '【UPS 1-3K】温升降额BCF问题' });
+    sMention.close();
+    const mentionPrompt = '<USER_REQUEST>参考 @[conversation:00000000-0000-0000-0000-000000000001] 排查</USER_REQUEST><ADDITIONAL_METADATA>x is a [Conversation]: Conversation ID: 00000000-0000-0000-0000-000000000001</ADDITIONAL_METADATA>';
+    lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: mentionPrompt }));
+    fs.writeFileSync(transcriptPath, lines.join('\n') + '\n', 'utf8');
+    const t33 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-flow', rootConversationId: 'c-flow', workspacePaths: [wsDir], transcriptPath, lastUserInput: mentionPrompt },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
-    assert.ok(t3Pivot.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 3'));
+    const msg33 = t33.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.ok(msg33.includes('择一【UPS 1-3K】【PCOS】'), `Expected cross-product choose, got: ${msg33}`);
+    assert.ok(t31Prompt.length > 0 && t33Prompt.length > 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('passive Stop returns {} on Plan Mode TERMINAL_STEP_TYPE, enqueues stop-fallback, and next session drains it', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-stop-fb-'));
+test('blind opening upgrades once at Turn 2 and handoff goal enriches short first prompt', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-blind-'));
   const dataDir = path.join(tmpDir, 'data');
   const projectsDir = path.join(tmpDir, 'projects');
-  const artDir = path.join(tmpDir, 'artifacts');
+  const wsDir = path.join(tmpDir, 'demo-ws');
+  const blindTranscript = path.join(tmpDir, 'blind.jsonl');
   fs.mkdirSync(projectsDir, { recursive: true });
-  fs.mkdirSync(artDir, { recursive: true });
-  fs.writeFileSync(path.join(artDir, 'implementation_plan.md'), '# Implementation Plan: 去UI极简重构\n', 'utf8');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, 'PROJECT_STATE.md'), '# State\n- 核心目标：优化母线过压保护逻辑\n', 'utf8');
+
+  try {
+    const store = new CompassStore(path.join(dataDir, 'index.db'));
+    store.upsertSession({
+      conversationId: 'c-blind',
+      rev: 1,
+      lastAutoTitle: '【ASC】需求查看',
+      firstPrompt: '先调查一下飞书需求背景',
+      userTurnCount: 1,
+      lastPromptedTurn: 1,
+    });
+    store.close();
+
+    const t2Lines = [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>先调查一下飞书需求背景</USER_REQUEST>' }),
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>继续</USER_REQUEST>' }),
+    ];
+    fs.writeFileSync(blindTranscript, t2Lines.join('\n') + '\n', 'utf8');
+    const t2 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-blind', rootConversationId: 'c-blind', workspacePaths: [wsDir], transcriptPath: blindTranscript, lastUserInput: '继续' },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.ok(t2.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 2'));
+
+    t2Lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>再看看</USER_REQUEST>' }));
+    fs.writeFileSync(blindTranscript, t2Lines.join('\n') + '\n', 'utf8');
+    const t3 = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-blind', rootConversationId: 'c-blind', workspacePaths: [wsDir], transcriptPath: blindTranscript, lastUserInput: '再看看' },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.deepEqual(t3, {});
+
+    // Handoff enriches short prompt from PROJECT_STATE.md.
+    const ho = handlePreInvocationEvent(
+      { invocationNum: 0, conversationId: 'c-ho', rootConversationId: 'c-ho', workspacePaths: [wsDir], lastUserInput: '/project-handoff' },
+      { pluginRoot: REPO_ROOT, dataDir, projectsDir }
+    );
+    assert.ok(ho.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--rev 1'));
+    const verify = new CompassStore(path.join(dataDir, 'index.db'));
+    assert.equal(verify.getSession('c-ho')?.firstPrompt, '优化母线过压保护逻辑');
+    verify.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('passive Stop persists signals only: never enqueues stop-fallback and locked sessions never emit --drain', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compass-stop-clean-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const projectsDir = path.join(tmpDir, 'projects');
+  fs.mkdirSync(projectsDir, { recursive: true });
 
   try {
     const stopOut = handleStopEvent(
@@ -148,7 +238,6 @@ test('passive Stop returns {} on Plan Mode TERMINAL_STEP_TYPE, enqueues stop-fal
         conversationId: 'c-plan',
         rootConversationId: 'c-plan',
         terminationReason: 'TERMINAL_STEP_TYPE',
-        artifactDirectoryPath: artDir,
         lastUserInput: '/plan 砍掉UI并优化自动命名',
         fullyIdle: true,
         continuationActive: false,
@@ -158,24 +247,18 @@ test('passive Stop returns {} on Plan Mode TERMINAL_STEP_TYPE, enqueues stop-fal
     assert.deepEqual(stopOut, {});
 
     const store = new CompassStore(path.join(dataDir, 'index.db'));
-    const jobs = store.listPendingJobs();
-    assert.equal(jobs.length, 1);
-    assert.equal(jobs[0].payload.kind, 'stop-fallback');
-    assert.equal(jobs[0].payload.items[0].planHeading, '去UI极简重构');
+    assert.equal(store.listPendingJobs().length, 0);
+    assert.equal(store.getSession('c-plan')?.firstPrompt, '砍掉UI并优化自动命名');
+    store.upsertSession({ conversationId: 'c-locked', locked: true });
+    store.enqueueJob('legacy-j', { kind: 'auto-rename', items: [{ conversationId: 'c-plan' }] });
     store.close();
 
-    // Locked second session still triggers silent --drain maintenance command so c-plan heals automatically.
-    const store2 = new CompassStore(path.join(dataDir, 'index.db'));
-    store2.upsertSession({ conversationId: 'c-locked', locked: true });
-    store2.close();
-
-    const drainOut = handlePreInvocationEvent(
+    const lockedOut = handlePreInvocationEvent(
       { invocationNum: 0, conversationId: 'c-locked', rootConversationId: 'c-locked', lastUserInput: '你好' },
       { pluginRoot: REPO_ROOT, dataDir, projectsDir }
     );
-    assert.ok(drainOut.injectSteps?.[0]?.systemMessage?.systemMessage.includes('--drain'));
+    assert.deepEqual(lockedOut, {});
 
-    // Malformed CLI stdin fails open with {}.
     const cliRes = await runHookCli('{broken-json', { ...process.env, PLUGIN_DATA: dataDir });
     assert.equal(cliRes.code, 0);
     assert.deepEqual(JSON.parse(cliRes.stdout), {});

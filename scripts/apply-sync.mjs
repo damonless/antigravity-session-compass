@@ -2,30 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDefaultDataDir } from '../dist/extract/cold-bootstrap.js';
 import { CompassStore } from '../dist/index/store.js';
-import {
-  loadStaticPreferences,
-  resolvePrefixRouting,
-  setWorkspaceTagAlias,
-} from '../dist/rules/preference-learner.js';
+import { loadStaticPreferences, resolvePrefixRouting, setWorkspaceTagAlias } from '../dist/rules/preference-learner.js';
 import { loadRulesFromFile, writeRulesAtomic } from '../dist/rules/rules-loader.js';
 import { normalizeFinalTitle } from '../dist/rules/title-normalizer.js';
 import { cleanPromptText, isLowValuePrompt } from '../dist/rules/title-synthesizer.js';
 import { ConversationClient } from '../dist/sync/conversation-client.js';
-import {
-  buildRollbackJob,
-  executeSyncJob,
-  isNotFoundEphemeralError,
-  refreshConversationsCache,
-} from '../dist/sync/sync-executor.js';
+import { pollRemoteConversations } from '../dist/sync/remote-poller.js';
+import { buildRollbackJob, executeSyncJob, isNotFoundEphemeralError, refreshConversationsCache } from '../dist/sync/sync-executor.js';
 
 const MAX_DRAIN_PER_RUN = 5;
+const BAD_PREFIX_ONLY_RE = /^【(?:PCO|13UH|scratch|Inverter\(archiv[^】]*)】/i;
 const BROKEN_LEGACY_PATTERNS = [
-  /\/[a-z][a-z0-9_-]{1,}/i,
-  /…/,
-  /请查看@/,
-  /^【[^【】]*·/,
-  /^【Inverter\(archiv/i,
-  /^【PCO】/,
+  /\/[a-z][a-z0-9_-]{1,}/i, /…/, /请查看@/, /^【[^【】]*·/,
+  /^【Inverter\(archiv/i, /^【PCO】/, /^【13UH】/i, /^【scratch】/i,
   /^【[^【】]+】(?:实现|修复|排查|调研|设计)\s+.*[？?]$/,
 ];
 
@@ -49,6 +38,7 @@ function parseArgs(argv) {
     else if (key === '--repair-legacy') { args.repairLegacy = true; }
     else if (key === '--dry-run') { args.dryRun = true; }
     else if (key === '--force') { args.force = true; }
+    else if (key === '--quiet') { args.quiet = true; }
     else if (key === '--rollback' && hasVal) { args.rollbackId = next; i += 1; }
     else if (key === '--set-alias' && hasVal) { args.setAlias = next; i += 1; }
     else if (key === '--limit' && hasVal) { args.limit = Number(next); i += 1; }
@@ -141,12 +131,7 @@ async function drainPendingJobs(client, store, prefs, options = {}) {
   for (const job of pending) {
     if (processed >= maxCount) break;
     const payload = job.payload;
-    if (
-      excludeCid &&
-      Array.isArray(payload?.items) &&
-      payload.items.length === 1 &&
-      payload.items[0]?.conversationId === excludeCid
-    ) {
+    if (excludeCid && Array.isArray(payload?.items) && payload.items.length === 1 && payload.items[0]?.conversationId === excludeCid) {
       continue;
     }
     processed += 1;
@@ -243,7 +228,7 @@ async function runRepairLegacy(client, store, prefs, dataDir, opts) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNotFoundEphemeralError(msg)) {
         if (!opts.dryRun) {
-          store.upsertSession({ conversationId: s.conversationId, ephemeral: true, locked: true, syncStatus: 'synced', syncError: null }, { touchUpdatedAt: false });
+          store.upsertSession({ conversationId: s.conversationId, ephemeral: true, locked: s.locked, syncStatus: 'synced', syncError: null }, { touchUpdatedAt: false });
         }
         skipped.push({ conversationId: s.conversationId, reason: 'ephemeral_404' });
         continue;
@@ -289,9 +274,16 @@ async function runRepairLegacy(client, store, prefs, dataDir, opts) {
       exemplars,
       prefs
     );
-    const chosenBody = isUsableSummaryForRepair(remoteSummary, remoteAnnTitle)
-      ? cleanPromptText(remoteSummary) || remoteSummary
-      : cleanPromptText(s.firstPrompt) || remoteSummary || '';
+    const bracketMatch = remoteAnnTitle.match(/^【([^【】]+)】([\s\S]*)$/);
+    const existingBody = (bracketMatch?.[2] ?? '').trim();
+    const keepExistingBody =
+      BAD_PREFIX_ONLY_RE.test(remoteAnnTitle) &&
+      existingBody.length >= 2 && !existingBody.includes('…') && !existingBody.includes('/');
+    const chosenBody = keepExistingBody
+      ? existingBody
+      : isUsableSummaryForRepair(remoteSummary, remoteAnnTitle)
+        ? cleanPromptText(remoteSummary) || remoteSummary
+        : cleanPromptText(s.firstPrompt) || remoteSummary || '';
     if (!chosenBody) {
       skipped.push({ conversationId: s.conversationId, reason: 'no_topic_source' });
       continue;
@@ -325,15 +317,8 @@ async function runRepairLegacy(client, store, prefs, dataDir, opts) {
 
   const res = await executeSyncJob(
     {
-      kind: 'batch-rename',
-      sourceKindOverride: 'legacy-repair',
-      preserveExistingTag: true,
-      items: planned.map((p) => ({
-        conversationId: p.conversationId,
-        annotations: { title: p.newTitle },
-        rev: 1,
-        force: true,
-      })),
+      kind: 'batch-rename', sourceKindOverride: 'legacy-repair', preserveExistingTag: true,
+      items: planned.map((p) => ({ conversationId: p.conversationId, annotations: { title: p.newTitle }, rev: 1, force: true })),
     },
     { client, store, prefs }
   );
@@ -434,8 +419,10 @@ async function main() {
         const drainedJobs = args.drain
           ? await drainPendingJobs(client, store, prefs, { excludeCid: args.cids[0] })
           : [];
+        await pollRemoteConversations(client, store, { currentCid: args.cids[0] ?? null, force: Boolean(args.refreshOnce) });
         const totalFailed = res.failed + drainedJobs.reduce((acc, r) => acc + r.failed, 0);
-        console.log(JSON.stringify({ ok: totalFailed === 0, mode: 'inline', ...res, ...(args.drain ? { drainedJobs } : {}) }));
+        if (args.quiet && totalFailed === 0) process.stdout.write('ok\n');
+        else console.log(JSON.stringify({ ok: totalFailed === 0, mode: 'inline', ...res, ...(args.drain ? { drainedJobs } : {}) }));
         if (totalFailed > 0) process.exitCode = 1;
         return;
       }
@@ -454,8 +441,9 @@ async function main() {
     }
 
     if (args.refreshOnce) {
-      const synced = await runBestEffortRefresh(client, store, prefs);
-      console.log(JSON.stringify({ ok: synced !== null, mode: 'refresh-once', synced }));
+      const poll = await pollRemoteConversations(client, store, { currentCid: args.cids[0] ?? null, force: true });
+      if (args.quiet && poll.polled) process.stdout.write('ok\n');
+      else console.log(JSON.stringify({ ok: poll.polled, mode: 'refresh-once', synced: poll.scanned, ...poll }));
       return;
     }
 

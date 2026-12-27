@@ -19,6 +19,7 @@ const NON_TICKET_PREFIXES = new Set([
   'ADR', 'ECO', 'SLA', 'EF', 'EC', 'ERR', 'V1', 'V2', 'V3',
 ]);
 
+export const PLACEHOLDER_TAG_RE = /^(?:new|untitled|chat|session|general|default|待定|未命名|新会话)$/i;
 const UNSAFE_CHARS_RE = /[\x00-\x1f\x7f'"`$\\;|&<>]/g;
 const LEADING_ASCII_BRACKET_RE = /^\[([^\[\]]{1,24})\]\s*(.*)$/;
 const FULLWIDTH_BRACKET_RE = /^【([^【】]*)】([\s\S]*)$/;
@@ -26,8 +27,27 @@ const LEADING_BODY_SEP_RE = /^[\s:：\-–—·|]+/;
 const LEADING_MECH_VERB_RE =
   /^(?:(?:实现|修复|排查|调研|设计|重构|优化|评审|迁移|测试|文档|新增|开发|定位|分析|查看|梳理)\s+|(?:关于|请问|麻烦|帮我|帮忙|请教)\s*)/u;
 const TRAILING_PUNCT_RE = /[？?。！!，,；;：:\s]+$/u;
+const TRAILING_DANGLING_PARTICLE_RE = /[的是与和及了在有]+$/u;
 const DANGLING_OPEN_BRACKET_RE = /[（(\[【][^）)\]】]*$/u;
 const SIMILARITY_NOISE_RE = /[\s\p{P}\p{S}]+/gu;
+const ALNUM_RE = /[A-Za-z0-9]/;
+
+export function isPlaceholderTag(tag: string | null | undefined): boolean {
+  const trimmed = String(tag ?? '').trim();
+  return Boolean(trimmed) && PLACEHOLDER_TAG_RE.test(trimmed);
+}
+
+function isCompoundAtomChar(segments: string[], idx: number): boolean {
+  const ch = segments[idx];
+  if (!ch) return false;
+  if (ALNUM_RE.test(ch)) return true;
+  if (ch === '.' || ch === '-') {
+    const prev = segments[idx - 1];
+    const next = segments[idx + 1];
+    return Boolean(prev && next && ALNUM_RE.test(prev) && ALNUM_RE.test(next));
+  }
+  return false;
+}
 
 function graphemeWidth(grapheme: string): number {
   return WIDE_GRAPHEME_RE.test(grapheme) ? 2 : 1;
@@ -71,21 +91,20 @@ export function truncateVisualWidth(text: string, maxWidth: number): string {
   }
 
   let acc = segments.slice(0, cutIndex).join('');
-  // Avoid cutting an ASCII identifier mid-word if a clean boundary sits within the last 6 columns.
+  // Avoid cutting ASCII identifiers or compound tokens (v2.0.1, 1-3K, PLAN-0009) mid-atom.
   if (
+    cutIndex > 0 &&
     cutIndex < segments.length &&
-    /[A-Za-z0-9]/.test(segments[cutIndex - 1] ?? '') &&
-    /[A-Za-z0-9]/.test(segments[cutIndex] ?? '')
+    isCompoundAtomChar(segments, cutIndex - 1) &&
+    isCompoundAtomChar(segments, cutIndex)
   ) {
     let backCols = 0;
     for (let j = cutIndex - 1; j > 0; j -= 1) {
       backCols += graphemeWidth(segments[j]!);
-      if (backCols > 6) break;
-      const ch = segments[j]!;
-      const prev = segments[j - 1]!;
-      if (/[\s\-_/.]/.test(ch) || !/[A-Za-z0-9]/.test(prev)) {
+      if (backCols > 8) break;
+      if (!isCompoundAtomChar(segments, j - 1)) {
         const candidate = segments.slice(0, j).join('').trimEnd();
-        if (candidate.length >= 2) {
+        if (visualWidth(candidate) >= 6) {
           acc = candidate;
           break;
         }
@@ -93,7 +112,13 @@ export function truncateVisualWidth(text: string, maxWidth: number): string {
     }
   }
 
-  return `${acc.trimEnd()}…`;
+  acc = acc.trimEnd();
+  const withoutParticle = acc.replace(TRAILING_DANGLING_PARTICLE_RE, '').trimEnd();
+  if (visualWidth(withoutParticle) >= 6) {
+    acc = withoutParticle;
+  }
+
+  return `${acc}…`;
 }
 
 function stripBalancedOuterWrappers(text: string): string {
@@ -125,6 +150,22 @@ export function sanitizeBracketTag(rawTag: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   return sliceToVisualWidth(cleaned, 14).trim();
+}
+
+export function hasCustomBracketPrefix(title: string | null | undefined): boolean {
+  const trimmed = String(title ?? '').trim();
+  if (!trimmed) return false;
+  const fullMatch = trimmed.match(FULLWIDTH_BRACKET_RE);
+  if (fullMatch) {
+    const tag = (fullMatch[1] ?? '').trim();
+    return tag.length > 0 && tag.length <= 24 && !PLACEHOLDER_TAG_RE.test(tag);
+  }
+  const asciiMatch = trimmed.match(LEADING_ASCII_BRACKET_RE);
+  if (asciiMatch) {
+    const tag = (asciiMatch[1] ?? '').trim();
+    return tag.length > 0 && tag.length <= 24 && !PLACEHOLDER_TAG_RE.test(tag);
+  }
+  return false;
 }
 
 export function extractBracketTag(title: string | null | undefined): { tag: string; body: string } | null {

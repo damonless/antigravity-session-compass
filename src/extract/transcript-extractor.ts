@@ -1,6 +1,9 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { isValidTicketEntity } from '../rules/title-normalizer.js';
+import { decodeFileUriToPath } from './project-registry.js';
+import { extractBracketTag, isValidTicketEntity } from '../rules/title-normalizer.js';
+import { cleanPromptText } from '../rules/title-synthesizer.js';
 
 export interface TranscriptSignals {
   firstUserPrompt: string;
@@ -11,6 +14,19 @@ export interface TranscriptSignals {
   entities: string[];
 }
 
+export interface ConversationMention {
+  conversationId: string | null;
+  title: string | null;
+  tag: string | null;
+  topic: string | null;
+}
+
+export interface HandoffGoalOptions {
+  homeDir?: string;
+  nowMs?: number;
+  maxAgeMs?: number;
+}
+
 const TICKET_RE = /\b[A-Z][A-Z0-9]{1,11}-\d{1,7}\b(?![-A-Za-z0-9])/g;
 const PR_ISSUE_CTX_RE = /(?:^|[^A-Za-z0-9_&#])(#\d{1,7})\b(?![A-Fa-f0-9])/g;
 const CSS_COLOR_PREFIX_RE =
@@ -18,6 +34,163 @@ const CSS_COLOR_PREFIX_RE =
 const FILE_EXT_PATH_RE =
   /\b(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|cs|c|h|cpp|hpp|json|md|yml|yaml|sql|html|css|sh|ps1)\b/g;
 const GENERIC_PLAN_HEADING_RE = /^(?:implementation plan|execution plan|plan|walkthrough|task|todo|计划书|实施计划)$/i;
+const CONVERSATION_MENTION_RE = /@\[conversation:(?:"([^"]+)"|([^\]]+))\]/g;
+const METADATA_CONVERSATION_RE =
+  /is a \[Conversation\]:\s*Conversation ID:\s*([0-9a-fA-F-]{36})(?:,\s*Title:\s*([^\r\n]+))?/g;
+const HANDOFF_TRIGGER_RE = /project-handoff|PROJECT_STATE/i;
+const HANDOFF_CARRIER_RE = /交接载体\s*[:：]\s*([^\r\n]+)/;
+const EXPLICIT_STATE_PATH_RE =
+  /(?:file:\/\/\/[^\s"'`<>()]+PROJECT_STATE\.md|[A-Za-z]:[\\/][^\s"'`<>()]+PROJECT_STATE\.md|\/[^\s"'`<>()]+PROJECT_STATE\.md)/i;
+const HANDOFF_GOAL_LINE_RE = /(?:^|\r?\n)\s*[-*•]?\s*核心目标\s*[:：]\s*(.+)/;
+const HANDOFF_MAX_READ_BYTES = 4096;
+const HANDOFF_DEFAULT_MAX_AGE_MS = 86_400_000;
+
+function parseMentionTitle(rawTitle: string | null): { title: string | null; tag: string | null; topic: string | null } {
+  const cleaned = String(rawTitle ?? '').replace(/<\/ADDITIONAL_METADATA>.*$/i, '').trim();
+  if (!cleaned) return { title: null, tag: null, topic: null };
+  const parsed = extractBracketTag(cleaned);
+  if (parsed) {
+    return { title: cleaned, tag: parsed.tag || null, topic: parsed.body || null };
+  }
+  return { title: cleaned, tag: null, topic: cleaned };
+}
+
+export function extractConversationMentions(raw: string | null | undefined): ConversationMention[] {
+  const text = String(raw ?? '');
+  if (!text) return [];
+
+  const mentions: ConversationMention[] = [];
+  const reqMatch = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const metaMatch = text.match(/<ADDITIONAL_METADATA>([\s\S]*?)(?:<\/ADDITIONAL_METADATA>|$)/i);
+  const mentionScope = reqMatch?.[1] ?? text.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '');
+  const metaScope = metaMatch?.[1] ?? text;
+
+  for (const match of mentionScope.matchAll(CONVERSATION_MENTION_RE)) {
+    const rawRef = (match[1] ?? match[2] ?? '').trim();
+    if (!rawRef) continue;
+    const parsed = parseMentionTitle(rawRef);
+    const exists = mentions.some((m) => m.title?.toLowerCase() === parsed.title?.toLowerCase());
+    if (!exists) {
+      mentions.push({ conversationId: null, ...parsed });
+    }
+  }
+
+  for (const match of metaScope.matchAll(METADATA_CONVERSATION_RE)) {
+    const conversationId = match[1]?.trim() || null;
+    const parsed = parseMentionTitle(match[2] ?? null);
+    const byId = conversationId ? mentions.find((m) => m.conversationId?.toLowerCase() === conversationId.toLowerCase()) : undefined;
+    if (byId) continue;
+
+    const byTitle = mentions.find(
+      (m) =>
+        m.conversationId === null &&
+        ((parsed.title && m.title?.toLowerCase() === parsed.title.toLowerCase()) ||
+          (conversationId && m.title?.toLowerCase() === conversationId.toLowerCase()))
+    );
+    if (byTitle) {
+      byTitle.conversationId = conversationId;
+      if (parsed.title) {
+        byTitle.title = parsed.title;
+        byTitle.tag = parsed.tag;
+        byTitle.topic = parsed.topic;
+      }
+    } else {
+      mentions.push({ conversationId, ...parsed });
+    }
+  }
+
+  return mentions;
+}
+
+function normalizeCarrierPath(rawCandidate: string, workspacePath?: string | null): string | null {
+  let candidate = rawCandidate.trim();
+  const mdLinkMatch = candidate.match(/\(([^)]+)\)/);
+  if (mdLinkMatch?.[1]) candidate = mdLinkMatch[1].trim();
+  candidate = candidate.replace(/^[`'"]+|[`'"。，,；;]+$/g, '').trim();
+  if (!candidate) return null;
+  if (candidate.toLowerCase().startsWith('file://')) {
+    candidate = decodeFileUriToPath(candidate) ?? '';
+  }
+  if (!candidate) return null;
+  if (path.isAbsolute(candidate) || /^[A-Za-z]:[\\/]/.test(candidate)) {
+    return candidate;
+  }
+  if (workspacePath) {
+    return path.resolve(workspacePath, candidate);
+  }
+  return null;
+}
+
+export function extractHandoffGoalFromFile(
+  raw: string | null | undefined,
+  workspacePath?: string | null,
+  projectName?: string | null,
+  options?: HandoffGoalOptions
+): string | null {
+  const text = String(raw ?? '');
+  if (!HANDOFF_TRIGGER_RE.test(text)) return null;
+
+  const candidates: string[] = [];
+  const addCandidate = (p: string | null): void => {
+    if (!p) return;
+    const normalized = path.normalize(p);
+    if (!candidates.some((existing) => existing.toLowerCase() === normalized.toLowerCase())) {
+      candidates.push(normalized);
+    }
+  };
+
+  const carrierMatch = text.match(HANDOFF_CARRIER_RE);
+  if (carrierMatch?.[1]) {
+    addCandidate(normalizeCarrierPath(carrierMatch[1], workspacePath));
+  } else {
+    const explicitMatch = text.match(EXPLICIT_STATE_PATH_RE);
+    if (explicitMatch?.[0]) {
+      addCandidate(normalizeCarrierPath(explicitMatch[0], workspacePath));
+    }
+  }
+
+  const ws = (workspacePath ?? '').trim();
+  if (ws) {
+    addCandidate(path.join(ws, 'PROJECT_STATE.md'));
+  }
+
+  const proj = (projectName ?? '').trim();
+  if (proj && !proj.includes('..') && !/[\\/]/.test(proj)) {
+    const homeDir = options?.homeDir ?? os.homedir();
+    addCandidate(path.join(homeDir, '.gemini', 'handoffs', proj, 'PROJECT_STATE.md'));
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxAgeMs = options?.maxAgeMs ?? HANDOFF_DEFAULT_MAX_AGE_MS;
+
+  for (const filePath of candidates.slice(0, 3)) {
+    let fd: number | null = null;
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      if (Math.max(0, nowMs - stat.mtimeMs) > maxAgeMs) continue;
+
+      fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.allocUnsafe(Math.min(HANDOFF_MAX_READ_BYTES, stat.size));
+      const bytesRead = buf.length > 0 ? fs.readSync(fd, buf, 0, buf.length, 0) : 0;
+      const head = buf.toString('utf8', 0, bytesRead);
+      const goalMatch = head.match(HANDOFF_GOAL_LINE_RE);
+      if (goalMatch?.[1]) {
+        const cleaned = cleanPromptText(goalMatch[1]);
+        if (cleaned.length >= 2) return cleaned;
+      }
+    } catch {
+      continue;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  return null;
+}
 
 export function readGitHeadBranch(repoPath: string | null | undefined): string | null {
   if (!repoPath || !fs.existsSync(repoPath)) return null;

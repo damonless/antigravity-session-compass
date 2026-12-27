@@ -1,6 +1,6 @@
 {
   "name": "antigravity-session-compass",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "description": "Zero-UI, zero-dependency Antigravity 2.0 lifecycle plugin for continuous semantic session renaming and implicit preference learning.",

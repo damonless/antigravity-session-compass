@@ -20,9 +20,11 @@ const REQUIRED_RUNTIME_FILES = [
   'package.json',
   'dist/hooks/stop-handler.js',
   'dist/index/store.js',
+  'dist/rules/cue-tokenizer.js',
   'dist/rules/preference-learner.js',
   'dist/ai/inline-prompt.js',
   'dist/sync/conversation-client.js',
+  'dist/sync/remote-poller.js',
   'dist/sync/sync-executor.js',
 ];
 

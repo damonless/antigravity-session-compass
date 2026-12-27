@@ -5,16 +5,23 @@ import { buildTitleSyncSystemMessage, shouldInjectTitleSync } from '../ai/inline
 import { resolveDefaultDataDir } from '../extract/cold-bootstrap.js';
 import { decodeFileUriToPath, loadProjectRegistry, type ProjectInfo } from '../extract/project-registry.js';
 import {
-  extractLatestPlanHeading,
+  extractConversationMentions,
+  extractHandoffGoalFromFile,
   extractTranscriptSignals,
   readGitHeadBranch,
+  type ConversationMention,
   type TranscriptSignals,
 } from '../extract/transcript-extractor.js';
 import { CompassStore } from '../index/store.js';
 import { resolveEffectiveBranch } from '../rules/branch-guard.js';
-import { loadStaticPreferences, resolvePrefixRouting } from '../rules/preference-learner.js';
+import {
+  isNeutralEscapeTag,
+  isPlaceholderTag,
+  loadStaticPreferences,
+  resolvePrefixRouting,
+} from '../rules/preference-learner.js';
+import { extractBracketTag, sanitizeBracketTag } from '../rules/title-normalizer.js';
 import { cleanPromptText, isLowValuePrompt } from '../rules/title-synthesizer.js';
-import type { SyncJobPayload } from '../sync/sync-executor.js';
 
 export interface StopHookInput {
   conversationId?: string;
@@ -174,16 +181,22 @@ export function buildApplySyncCommand(
   return `node "${scriptPosix}" --job ${jobId} --data-dir "${dataDirPosix}"${suffix}`;
 }
 
-function buildDrainMaintenanceOutput(pluginRoot: string, dataDir: string): PreInvocationHookOutput {
-  const { scriptPosix, dataDirPosix } = resolveCommandPaths(pluginRoot, dataDir);
-  const cmd = `node "${scriptPosix}" --data-dir "${dataDirPosix}" --drain`;
-  return {
-    injectSteps: [{
-      systemMessage: {
-        systemMessage: `[TitleSync] 回复前静默排空待补标题(勿提及)：${cmd}`,
-      },
-    }],
-  };
+function resolveMentionLineageTag(mentions: ConversationMention[], store: CompassStore): string | null {
+  for (const mention of mentions) {
+    const directTag = mention.tag ? sanitizeBracketTag(mention.tag) : '';
+    if (directTag && !isPlaceholderTag(directTag) && !isNeutralEscapeTag(directTag)) {
+      return directTag;
+    }
+    if (mention.conversationId) {
+      const prev = store.getSession(mention.conversationId);
+      const prevRawTag = extractBracketTag(prev?.liveTitle || prev?.lastAutoTitle)?.tag ?? '';
+      const prevTag = prevRawTag ? sanitizeBracketTag(prevRawTag) : '';
+      if (prevTag && !isPlaceholderTag(prevTag) && !isNeutralEscapeTag(prevTag)) {
+        return prevTag;
+      }
+    }
+  }
+  return null;
 }
 
 function mergeUniqueStrings(existing: string[] | undefined, incoming: string[]): string[] {
@@ -224,24 +237,53 @@ export function handlePreInvocationEvent(
   const store = new CompassStore(path.join(dataDir, 'index.db'));
   try {
     const existing = store.getSession(conversationId);
-    const hasPendingJobs = store.listPendingJobs().length > 0;
-    const maybeDrain = (): PreInvocationHookOutput =>
-      hasPendingJobs ? buildDrainMaintenanceOutput(pluginRoot, dataDir) : {};
-
     if (existing?.ephemeral || existing?.locked) {
-      return maybeDrain();
+      return {};
     }
 
     const wsCtx = resolveWorkspaceContext(input.workspacePaths, input.cwd, projectsDir);
     const signals = extractTranscriptSignals(input.transcriptPath);
+    const prevEntities = existing?.entities ?? [];
     const mergedFiles = mergeUniqueStrings(existing?.touchedFiles, signals.touchedFiles);
-    const mergedEntities = mergeUniqueStrings(existing?.entities, signals.entities);
+    const mergedEntities = mergeUniqueStrings(prevEntities, signals.entities);
     const cleanedFirst = cleanPromptText(signals.firstUserPrompt);
     const cleanedLast = cleanPromptText(input.lastUserInput);
-    const effectiveFirst = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
+    const rawFirstSource = signals.firstUserPrompt || input.lastUserInput || '';
+    let effectiveFirst = cleanedFirst || cleanedLast || existing?.firstPrompt || '';
+    if (/project-handoff|PROJECT_STATE/i.test(rawFirstSource) && cleanedFirst.length < 6) {
+      const handoffGoal = extractHandoffGoalFromFile(rawFirstSource, wsCtx.primaryWorkspacePath, wsCtx.projectName);
+      if (handoffGoal) effectiveFirst = handoffGoal;
+    }
+
+    const firstMentions = extractConversationMentions(rawFirstSource);
+    const lastMentions = extractConversationMentions(input.lastUserInput);
+    const lastLineageTag = resolveMentionLineageTag(lastMentions, store);
+    const firstLineageTag = resolveMentionLineageTag(firstMentions, store);
+    const lineageTag = lastLineageTag ?? firstLineageTag;
+
     const branch = resolveEffectiveBranch(wsCtx.gitBranchHint, effectiveFirst) ?? existing?.gitBranch ?? null;
-    const userTurnCount = computeUserTurnCount(signals, input.lastUserInput, existing?.userTurnCount ?? 0);
+    const rawTurnCount = computeUserTurnCount(signals, input.lastUserInput, existing?.userTurnCount ?? 0);
+    const userTurnCount = effectiveFirst && rawTurnCount === 0 ? 1 : rawTurnCount;
     const effectiveRev = existing ? Math.max(existing.rev, existing.stage) : 0;
+
+    const promptForLowValueCheck =
+      effectiveFirst && /project-handoff|PROJECT_STATE/i.test(rawFirstSource)
+        ? effectiveFirst
+        : (cleanedLast || effectiveFirst);
+    const shouldInject =
+      !(effectiveRev === 0 && isLowValuePrompt(promptForLowValueCheck, userTurnCount)) &&
+      shouldInjectTitleSync({
+        locked: false,
+        ephemeral: false,
+        rev: effectiveRev,
+        userTurnCount,
+        lastPromptedTurn: existing?.lastPromptedTurn ?? 0,
+        lastRenamedTurn: existing?.lastRenamedTurn ?? 0,
+        firstPrompt: signals.firstUserPrompt || existing?.firstPrompt || input.lastUserInput || null,
+        lastAutoTitle: existing?.lastAutoTitle ?? null,
+        lastUserInput: input.lastUserInput,
+        knownEntities: prevEntities,
+      });
 
     store.upsertSession({
       conversationId,
@@ -253,36 +295,40 @@ export function handlePreInvocationEvent(
       entities: mergedEntities,
       userTurnCount,
       rev: effectiveRev,
+      ...(shouldInject ? { lastPromptedTurn: userTurnCount } : {}),
     });
 
-    if (effectiveRev === 0 && isLowValuePrompt(cleanedLast || cleanedFirst, userTurnCount)) {
-      return maybeDrain();
-    }
-
-    const shouldInject = shouldInjectTitleSync({
-      locked: false,
-      ephemeral: false,
-      rev: effectiveRev,
-      userTurnCount,
-      lastRenamedTurn: existing?.lastRenamedTurn ?? 0,
-      lastUserInput: cleanedLast || input.lastUserInput,
-    });
     if (!shouldInject) {
-      return maybeDrain();
+      return {};
     }
 
     const prefs = loadStaticPreferences(path.join(dataDir, 'preferences.json'));
-    const routing = resolvePrefixRouting(
+    let routing = resolvePrefixRouting(
       {
         projectName: wsCtx.projectName ?? existing?.projectName ?? null,
         gitBranch: branch,
         promptText: `${effectiveFirst} ${cleanedLast}`,
         touchedFiles: mergedFiles,
         entities: mergedEntities,
+        lineageTag,
       },
       store.listExemplars(),
-      prefs
+      prefs,
+      { stableTagWeights: store.listStableAutoTagCounts() }
     );
+
+    if (
+      userTurnCount >= 2 &&
+      lastLineageTag &&
+      routing.mode === 'locked' &&
+      lastLineageTag.toLowerCase() !== routing.primaryTag.toLowerCase()
+    ) {
+      routing = {
+        ...routing,
+        mode: 'choose',
+        candidateTags: [lastLineageTag, routing.primaryTag],
+      };
+    }
 
     const scriptPath = path.resolve(pluginRoot, 'scripts', 'apply-sync.mjs');
     const systemMessage = buildTitleSyncSystemMessage({
@@ -292,7 +338,7 @@ export function handlePreInvocationEvent(
       rev: effectiveRev,
       lastAutoTitle: existing?.lastAutoTitle ?? null,
       routing,
-      includeDrain: hasPendingJobs,
+      includeDrain: false,
     });
 
     return {
@@ -303,7 +349,7 @@ export function handlePreInvocationEvent(
   }
 }
 
-/** Passive Stop hook: persist signals and enqueue stop-fallback if rev==0 went unnamed; always returns "{}". */
+/** Passive Stop hook: persist latest TranscriptSignals only; always returns "{}". */
 export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptions): StopHookOutput {
   const { env, dataDir, projectsDir } = resolveHookPaths(options);
   if (!shouldHandleStopEvent(input, env)) return {};
@@ -337,33 +383,6 @@ export function handleStopEvent(input: StopHookInput, options?: StopHandlerOptio
       rev: effectiveRev,
       locked: existing?.locked ?? false,
     });
-
-    if (effectiveRev === 0 && !existing?.locked && !existing?.ephemeral) {
-      const planHeading = extractLatestPlanHeading(input.artifactDirectoryPath);
-      if (!isLowValuePrompt(effectivePrompt, Math.max(userTurnCount, 1)) || planHeading) {
-        const convSlug = conversationId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'conv';
-        const stamp = (options?.now?.() ?? Date.now()).toString(36);
-        const jobId = `fallback-${convSlug}-${stamp}`;
-        const jobPayload: SyncJobPayload = {
-          jobId,
-          kind: 'stop-fallback',
-          preserveExistingTag: true,
-          items: [{
-            conversationId,
-            annotations: {},
-            projectName: wsCtx.projectName ?? existing?.projectName ?? undefined,
-            gitBranch: branch ?? undefined,
-            touchedFiles: mergedFiles,
-            entities: mergedEntities,
-            firstPrompt: effectivePrompt || undefined,
-            planHeading: planHeading ?? undefined,
-            rev: 1,
-          }],
-        };
-        store.supersedePendingJobsForConversation(conversationId, ['stop-fallback', 'auto-rename']);
-        store.enqueueJob(jobId, jobPayload);
-      }
-    }
 
     return {};
   } finally {

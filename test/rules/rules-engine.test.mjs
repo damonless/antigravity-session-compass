@@ -14,6 +14,7 @@ import {
   resolveEffectiveBranch,
 } from '../../dist/rules/branch-guard.js';
 import {
+  hasCustomBracketPrefix,
   isValidTicketEntity,
   normalizeFinalTitle,
   sameBracketTag,
@@ -24,6 +25,7 @@ import {
 import {
   abbreviateProjectName,
   cleanPromptText,
+  hasCustomBracketPrefix as hasCustomBracketPrefixFromSynth,
   isLowValuePrompt,
   isMeaningfulCustomBracketedTitle,
   synthesizeTitle,
@@ -58,6 +60,14 @@ test('cleanPromptText strips mentions, stacked slash commands, branch lead-ins, 
   assert.equal(isLowValuePrompt('ok', 1), true);
   assert.equal(isLowValuePrompt('修复订单超时', 0), true);
   assert.equal(isLowValuePrompt('修复订单超时', 1), false);
+  assert.equal(
+    cleanPromptText('/swarm /plan 核心目标：在 v2.0.0 基线（已冻结）上推进 规则层重构'),
+    '规则层重构'
+  );
+  assert.equal(
+    cleanPromptText('/plan\n- 核心目标：在 main 分支上继续排查超时问题'),
+    '排查超时问题'
+  );
 });
 
 test('abbreviateProjectName handles archive suffix, generic tool suffix, and OS acronyms', () => {
@@ -67,6 +77,9 @@ test('abbreviateProjectName handles archive suffix, generic tool suffix, and OS 
   assert.equal(abbreviateProjectName('antigravity-session-compass'), 'ASC');
   assert.equal(abbreviateProjectName('3KU'), '3KU');
   assert.equal(abbreviateProjectName('scratch'), 'scratch');
+  assert.equal(abbreviateProjectName('1-3k-ups-hv'), '13KUH');
+  assert.equal(abbreviateProjectName('6-10k-ups-hv'), '610KUH');
+  assert.equal(abbreviateProjectName('BMS_Protocol_Simulator'), 'BMSPS');
 });
 
 test('imports v2 legacy rename_rules.json and rejects invalid regexes', () => {
@@ -169,6 +182,16 @@ test('normalizeFinalTitle enforces Naming DNA, strips unsafe PS chars, deduplica
   assert.equal(visualWidth('👨‍👩‍👧‍👦'), 2);
   assert.equal(truncateVisualWidth('ab👨‍👩‍👧‍👦cd', 5), 'ab👨‍👩‍👧‍👦…');
   assert.equal(/\uFFFD/.test(truncateVisualWidth('测试🚀发布', 6)), false);
+  assert.equal(truncateVisualWidth('【ASC】升级 v2.0.1 版本', 16), '【ASC】升级…');
+  assert.equal(truncateVisualWidth('【ASC】发布 1-3K 电源', 15), '【ASC】发布…');
+  assert.equal(truncateVisualWidth('【ASC】修复关于电池的说明', 22), '【ASC】修复关于电池…');
+
+  assert.equal(hasCustomBracketPrefix('【编译环境】'), true);
+  assert.equal(hasCustomBracketPrefixFromSynth('[ASC] 测试'), true);
+  assert.equal(hasCustomBracketPrefix('[General] hi'), false);
+  assert.equal(hasCustomBracketPrefix('【新会话】'), false);
+  assert.equal(hasCustomBracketPrefix('【】正文'), false);
+  assert.equal(hasCustomBracketPrefix('无前缀标题'), false);
 
   assert.equal(normalizeFinalTitle('【3KU · Dev_zy】实现 Boost 充电电流振荡？'), '【3KU】Boost 充电电流振荡');
   assert.equal(normalizeFinalTitle('【3KU】3KU板卡K版本检索配置'), '【3KU】板卡K版本检索配置');

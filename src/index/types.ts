@@ -15,6 +15,7 @@ export interface SessionRecord {
   stage: number;
   rev: number;
   lastRenamedTurn: number;
+  lastPromptedTurn: number;
   pinned: boolean;
   starred: boolean;
   archived: boolean;
@@ -57,5 +58,19 @@ export interface PendingJobRecord {
   status: string;
   summary: unknown;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface PolledRemoteSessionRow {
+  conversationId: string;
+  projectId?: string | null;
+  liveTitle: string | null;
+  remoteSummary: string | null;
+  locked?: boolean;
+  pinned?: boolean;
+  starred?: boolean;
+  archived?: boolean;
+  tags?: string[];
+  groupId?: string | null;
   updatedAt: string;
 }

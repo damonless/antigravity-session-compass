@@ -1,7 +1,7 @@
 {
   "name": "session-compass",
   "displayName": "Antigravity Session Compass",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "logo": "assets/logo.svg",
   "description": "无界面、零依赖的 Antigravity 会话无感自动命名插件：首轮即精准立牌、多轮话题演进自动更新、从手改标题自学习个人风格，并支持对话回滚与旧标题一键修复。",
   "author": {

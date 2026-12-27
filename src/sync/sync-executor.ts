@@ -1,15 +1,7 @@
 import type { CompassStore, SnapshotEntry } from '../index/store.js';
 import { resolvePrefixRouting } from '../rules/preference-learner.js';
-import {
-  normalizeFinalTitle,
-  sameBracketTag,
-  titleBigramSimilarity,
-} from '../rules/title-normalizer.js';
-import {
-  cleanPromptText,
-  isLowValuePrompt,
-  isMeaningfulCustomBracketedTitle,
-} from '../rules/title-synthesizer.js';
+import { hasCustomBracketPrefix, normalizeFinalTitle, sameBracketTag, titleBigramSimilarity } from '../rules/title-normalizer.js';
+import { cleanPromptText, isLowValuePrompt } from '../rules/title-synthesizer.js';
 import type { StaticPreferencesConfig } from '../rules/types.js';
 import type { ConversationAnnotations, ConversationClient, RemoteConversation } from './conversation-client.js';
 
@@ -194,9 +186,10 @@ export async function executeSyncJob(
   const isAutoManaged = job.kind === 'auto-rename' || job.kind === 'batch-rename' || job.kind === 'stop-fallback';
 
   for (const item of job.items) {
+    let local: ReturnType<CompassStore['getSession']> = null;
     try {
       const remote = await client.getConversation(item.conversationId);
-      const local = store.getSession(item.conversationId);
+      local = store.getSession(item.conversationId);
       const remoteAnnTitle = (remote.annotations?.title ?? '').trim() || null;
       const remoteSummary = (remote.state?.summary ?? '').trim() || null;
 
@@ -217,29 +210,20 @@ export async function executeSyncJob(
 
       if (isAutoManaged && !item.forceUnlock) {
         if (local?.locked) {
-          if (local.syncStatus === 'pending') {
+          if (remoteAnnTitle && remoteAnnTitle !== local.liveTitle) {
+            harvestHumanEdit(store, item.conversationId, remoteAnnTitle, local.lastAutoTitle ?? null, item, local);
+          } else if (local.syncStatus === 'pending') {
             store.upsertSession({ conversationId: item.conversationId, syncStatus: 'synced', syncError: null }, { touchUpdatedAt: false });
           }
           outcomes.push({ conversationId: item.conversationId, status: 'skipped_locked', prevTitle: remoteAnnTitle, newTitle: null });
           continue;
         }
-        if (
-          local?.lastAutoTitle &&
-          remoteAnnTitle &&
-          remoteAnnTitle !== local.lastAutoTitle &&
-          remoteAnnTitle !== local.pendingAutoTitle
-        ) {
+        if (local?.lastAutoTitle && remoteAnnTitle && remoteAnnTitle !== local.lastAutoTitle && remoteAnnTitle !== local.pendingAutoTitle) {
           harvestHumanEdit(store, item.conversationId, remoteAnnTitle, local.lastAutoTitle, item, local);
           outcomes.push({ conversationId: item.conversationId, status: 'skipped_human_edited', prevTitle: remoteAnnTitle, newTitle: null });
           continue;
         }
-        if (
-          !local?.lastAutoTitle &&
-          preserveExistingTag &&
-          remoteAnnTitle &&
-          remoteAnnTitle !== remoteSummary &&
-          isMeaningfulCustomBracketedTitle(remoteAnnTitle)
-        ) {
+        if (!local?.lastAutoTitle && preserveExistingTag && remoteAnnTitle && remoteAnnTitle !== remoteSummary && hasCustomBracketPrefix(remoteAnnTitle)) {
           harvestHumanEdit(store, item.conversationId, remoteAnnTitle, null, item, local);
           outcomes.push({ conversationId: item.conversationId, status: 'skipped_existing_custom', prevTitle: remoteAnnTitle, newTitle: null });
           continue;
@@ -341,12 +325,10 @@ export async function executeSyncJob(
       if (isNotFoundEphemeralError(msg)) {
         try {
           store.upsertSession(
-            { conversationId: item.conversationId, ephemeral: true, locked: true, pendingAutoTitle: null, syncStatus: 'synced', syncError: null },
+            { conversationId: item.conversationId, ephemeral: true, locked: local?.locked ?? false, pendingAutoTitle: null, syncStatus: 'synced', syncError: null },
             { touchUpdatedAt: false }
           );
-        } catch {
-          // Ignore secondary DB failure when marking ephemeral.
-        }
+        } catch { /* ignore secondary DB failure */ }
         outcomes.push({ conversationId: item.conversationId, status: 'skipped_ephemeral', prevTitle: null, newTitle: null });
         continue;
       }
@@ -355,16 +337,8 @@ export async function executeSyncJob(
           { conversationId: item.conversationId, pendingAutoTitle: null, syncStatus: 'failed', syncError: msg },
           { touchUpdatedAt: false }
         );
-      } catch {
-        // Ignore secondary DB failure when recording sync error state.
-      }
-      outcomes.push({
-        conversationId: item.conversationId,
-        status: 'error',
-        prevTitle: null,
-        newTitle: null,
-        error: msg,
-      });
+      } catch { /* ignore secondary DB failure */ }
+      outcomes.push({ conversationId: item.conversationId, status: 'error', prevTitle: null, newTitle: null, error: msg });
     }
   }
 
@@ -439,24 +413,15 @@ export function buildRollbackJob(
   const entries = store.getSnapshotEntries(snapshotId);
   const filterSet = conversationIds && conversationIds.length > 0 ? new Set(conversationIds) : null;
   const selected = filterSet ? entries.filter((e) => filterSet.has(e.conversationId)) : entries;
-
-  if (selected.length === 0) {
-    throw new Error(`No matching entries found for snapshot "${snapshotId}".`);
-  }
-
+  if (selected.length === 0) throw new Error(`No matching entries found for snapshot "${snapshotId}".`);
   const autoKinds = new Set(['auto-rename', 'batch-rename', 'stop-fallback', 'legacy-repair']);
   return {
     kind: 'rollback',
     items: selected.map((e) => {
-      const restoreLocked = autoKinds.has(String(e.sourceKind ?? ''))
-        ? true
-        : (e.prevLocked ?? false);
+      const restoreLocked = autoKinds.has(String(e.sourceKind ?? '')) ? true : (e.prevLocked ?? false);
       return {
         conversationId: e.conversationId,
-        annotations: {
-          title: e.prevTitle ?? '',
-          tags: e.prevTags ?? [],
-        },
+        annotations: { title: e.prevTitle ?? '', tags: e.prevTags ?? [] },
         forceUnlock: true,
         restoreLocked,
         restoreStage: e.prevStage ?? 0,

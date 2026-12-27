@@ -1,21 +1,59 @@
+import { extractConversationMentions } from '../extract/transcript-extractor.js';
+import { extractBracketTag, isValidTicketEntity } from '../rules/title-normalizer.js';
 import type { PrefixRoutingResult } from '../rules/types.js';
 
 export const PIVOT_CUE_RE =
   /换个(?:问题|话题|任务|方向)|接下来(?:做|看|处理)|另外(?:一个|看|问)|顺便(?:看|问|改)|切到|转到|砍掉|重新设计|switching gears|next task|another issue/i;
+
+const BLIND_OPENING_RE =
+  /(?:飞书|jira|https?:\/\/|@\[conversation:|不清楚|先调查|了解(?:问题|需求)?背景)/i;
+const EMPTY_SHELL_BODY_RE =
+  /^(?:需求|问题|消息|代码|日志|会话|项目|背景)?(?:查看|调查|了解|核查|背景|确认|恢复|分析)$/u;
+const TICKET_SCAN_RE = /\b[A-Z][A-Z0-9]{1,11}-\d{1,7}\b/g;
+const PLAN_ENTITY_RE = /^PLAN-\d{4,}$/;
 
 export function shouldInjectTitleSync(params: {
   locked: boolean;
   ephemeral: boolean;
   rev: number;
   userTurnCount: number;
-  lastRenamedTurn: number;
+  lastPromptedTurn?: number;
+  lastRenamedTurn?: number;
+  firstPrompt?: string | null;
+  lastAutoTitle?: string | null;
   lastUserInput?: string | null;
+  knownEntities?: readonly string[];
 }): boolean {
+  // Gate 0: Hard protection & per-turn idempotency (blocks Reactive Wakeup repeats).
   if (params.locked || params.ephemeral) return false;
-  if (params.rev <= 0) return true;
-  if (params.rev === 1) return true;
-  if (PIVOT_CUE_RE.test(params.lastUserInput ?? '')) return true;
-  return params.userTurnCount - params.lastRenamedTurn >= 2;
+  const prompted = params.lastPromptedTurn ?? 0;
+  if (params.userTurnCount > 0 && params.userTurnCount <= prompted) return false;
+
+  // Gate 1: Turn 1 initial naming + at most one Turn 2 retry if rev is still 0.
+  if (params.rev <= 0) return prompted < 2;
+
+  // Gate 2: Single root-cause upgrade for blind openings or empty-shell rev=1 titles.
+  if (params.rev === 1 && prompted <= 1 && params.userTurnCount >= 2) {
+    const blindOpening = BLIND_OPENING_RE.test(params.firstPrompt ?? '');
+    const lastBody = extractBracketTag(params.lastAutoTitle)?.body?.trim() ?? '';
+    const emptyShell = Boolean(lastBody && EMPTY_SHELL_BODY_RE.test(lastBody));
+    if (blindOpening || emptyShell) return true;
+  }
+
+  // Gate 3: Hard input-side topic pivot triggers.
+  const rawInput = params.lastUserInput ?? '';
+  if (PIVOT_CUE_RE.test(rawInput)) return true;
+
+  const knownUpper = new Set((params.knownEntities ?? []).map((e) => e.toUpperCase()));
+  for (const match of rawInput.matchAll(TICKET_SCAN_RE)) {
+    const tok = match[0];
+    if (!tok) continue;
+    if ((isValidTicketEntity(tok) || PLAN_ENTITY_RE.test(tok)) && !knownUpper.has(tok.toUpperCase())) {
+      return true;
+    }
+  }
+
+  return extractConversationMentions(rawInput).length > 0;
 }
 
 export function buildTitleSyncSystemMessage(params: {
@@ -31,7 +69,7 @@ export function buildTitleSyncSystemMessage(params: {
   const dataDirPosix = params.dataDir.replace(/\\/g, '/');
   const nextRev = Math.max(1, params.rev + 1);
   const drainFlag = params.includeDrain ? ' --drain' : '';
-  const cmd = `node "${scriptPosix}" --cid ${params.conversationId} --data-dir "${dataDirPosix}" --rev ${nextRev}${drainFlag} --title '【前缀】正文'`;
+  const cmd = `node --no-warnings "${scriptPosix}" --quiet --cid ${params.conversationId} --data-dir "${dataDirPosix}" --rev ${nextRev}${drainFlag} --title '【前缀】正文'`;
 
   const line1 =
     params.rev <= 0 || !params.lastAutoTitle

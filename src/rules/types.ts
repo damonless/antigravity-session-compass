@@ -63,6 +63,24 @@ export interface StaticPreferencesConfig {
   ignoreTags: string[];
 }
 
+export interface PrefixRoutingInput {
+  projectName?: string | null;
+  gitBranch?: string | null;
+  promptText?: string | null;
+  touchedFiles?: string[];
+  entities?: string[];
+  lineageTag?: string | null;
+}
+
+export interface PrefixRoutingOptions {
+  nowMs?: number;
+  /**
+   * Key format: `${projectNameLower}\0${tag}` (see `makeStableTagWeightKey`).
+   * Values are raw stable-session counts, multiplied by 0.25x inside workspace locking.
+   */
+  stableTagWeights?: ReadonlyMap<string, number>;
+}
+
 export interface PrefixRoutingResult {
   mode: 'locked' | 'choose';
   primaryTag: string;
